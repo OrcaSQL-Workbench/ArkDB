@@ -27,6 +27,8 @@ export interface PostgresAuthPlatform {
   md5(data: Uint8Array): Promise<Uint8Array>;
   sha256(data: Uint8Array): Promise<Uint8Array>;
   hmacSha256(key: Uint8Array, data: Uint8Array): Promise<Uint8Array>;
+  pbkdf2HmacSha256?(password: Uint8Array, salt: Uint8Array,
+    iterations: number, derivedKeyBytes: number): Promise<Uint8Array>;
   normalizeNfkc(value: string): string;
 }
 
@@ -61,6 +63,18 @@ export class HarmonyPostgresAuthPlatform implements PostgresAuthPlatform {
     await mac.init(symmetricKey);
     await mac.update({ data: data });
     return (await mac.doFinal()).data;
+  }
+  async pbkdf2HmacSha256(password: Uint8Array, salt: Uint8Array,
+    iterations: number, derivedKeyBytes: number): Promise<Uint8Array> {
+    const spec: cryptoFramework.PBKDF2Spec = {
+      algName: 'PBKDF2',
+      password: password,
+      salt: salt,
+      iterations: iterations,
+      keySize: derivedKeyBytes
+    };
+    const kdf = cryptoFramework.createKdf('PBKDF2|SHA256');
+    return (await kdf.generateSecret(spec)).data;
   }
   normalizeNfkc(value: string): string {
     return i18n.Normalizer.getInstance(i18n.NormalizerMode.NFKC).normalize(value);
@@ -184,34 +198,59 @@ export async function pbkdf2HmacSha256(password: Uint8Array, salt: Uint8Array,
   requireIntegerRange(iterations, 1, MAX_PBKDF2_ITERATIONS, 'PostgreSQL PBKDF2 iteration count');
   requireIntegerRange(derivedKeyBytes, 1, MAX_DERIVED_KEY_BYTES, 'PostgreSQL PBKDF2 derived-key length');
   const passwordSnapshot = copyBytes(password); const saltSnapshot = copyBytes(salt);
-  let keyBlock = new Uint8Array(0); const output = new Uint8Array(derivedKeyBytes);
+  let keyBlock = new Uint8Array(0);
   try {
     if (shouldAbort !== undefined && shouldAbort()) throw ArkDbError.cancelled('PostgreSQL SCRAM client was disposed.');
-    keyBlock = await hmacKeyBlock(passwordSnapshot, platform);
-    passwordSnapshot.fill(0);
-    const blocks = Math.ceil(derivedKeyBytes / SHA256_BYTES);
-    for (let block = 1; block <= blocks; block += 1) {
-      const firstInput = new Uint8Array(saltSnapshot.length + 4);
-      firstInput.set(saltSnapshot);
-      new DataView(firstInput.buffer).setUint32(saltSnapshot.length, block, false);
-      let value = new Uint8Array(0); let accumulated = new Uint8Array(0);
+    if (platform.pbkdf2HmacSha256 !== undefined &&
+      passwordSnapshot.length > 0 && saltSnapshot.length > 0) {
+      let result: Uint8Array | null = null;
       try {
-        if (shouldAbort !== undefined && shouldAbort()) throw ArkDbError.cancelled('PostgreSQL SCRAM client was disposed.');
-        value = await invokeHmac(keyBlock, firstInput, platform);
-        accumulated = copyBytes(value);
-        for (let iteration = 1; iteration < iterations; iteration += 1) {
-          if (shouldAbort !== undefined && shouldAbort()) throw ArkDbError.cancelled('PostgreSQL SCRAM client was disposed.');
-          const next = await invokeHmac(keyBlock, value, platform);
-          value.fill(0); value = next;
-          for (let index = 0; index < SHA256_BYTES; index += 1) accumulated[index] ^= value[index];
+        try {
+          result = await platform.pbkdf2HmacSha256(
+            passwordSnapshot, saltSnapshot, iterations, derivedKeyBytes);
+        } catch (_error) {
+          if (shouldAbort !== undefined && shouldAbort()) {
+            throw ArkDbError.cancelled('PostgreSQL SCRAM client was disposed.');
+          }
+          throw ArkDbError.auth('PostgreSQL PBKDF2-HMAC-SHA256 is unavailable.');
         }
-        const offset = (block - 1) * SHA256_BYTES;
-        output.set(accumulated.subarray(0, Math.min(SHA256_BYTES, derivedKeyBytes - offset)), offset);
-      } finally { firstInput.fill(0); value.fill(0); accumulated.fill(0); }
+        if (shouldAbort !== undefined && shouldAbort()) {
+          throw ArkDbError.cancelled('PostgreSQL SCRAM client was disposed.');
+        }
+        return requirePlatformBytes(
+          result, derivedKeyBytes, 'PostgreSQL PBKDF2-HMAC-SHA256');
+      } finally {
+        if (result instanceof Uint8Array) result.fill(0);
+      }
     }
-    return output;
-  } catch (error) {
-    output.fill(0); throw error as Error;
+    const output = new Uint8Array(derivedKeyBytes);
+    try {
+      keyBlock = await hmacKeyBlock(passwordSnapshot, platform);
+      passwordSnapshot.fill(0);
+      const blocks = Math.ceil(derivedKeyBytes / SHA256_BYTES);
+      for (let block = 1; block <= blocks; block += 1) {
+        const firstInput = new Uint8Array(saltSnapshot.length + 4);
+        firstInput.set(saltSnapshot);
+        new DataView(firstInput.buffer).setUint32(saltSnapshot.length, block, false);
+        let value = new Uint8Array(0); let accumulated = new Uint8Array(0);
+        try {
+          if (shouldAbort !== undefined && shouldAbort()) throw ArkDbError.cancelled('PostgreSQL SCRAM client was disposed.');
+          value = await invokeHmac(keyBlock, firstInput, platform);
+          accumulated = copyBytes(value);
+          for (let iteration = 1; iteration < iterations; iteration += 1) {
+            if (shouldAbort !== undefined && shouldAbort()) throw ArkDbError.cancelled('PostgreSQL SCRAM client was disposed.');
+            const next = await invokeHmac(keyBlock, value, platform);
+            value.fill(0); value = next;
+            for (let index = 0; index < SHA256_BYTES; index += 1) accumulated[index] ^= value[index];
+          }
+          const offset = (block - 1) * SHA256_BYTES;
+          output.set(accumulated.subarray(0, Math.min(SHA256_BYTES, derivedKeyBytes - offset)), offset);
+        } finally { firstInput.fill(0); value.fill(0); accumulated.fill(0); }
+      }
+      return output;
+    } catch (error) {
+      output.fill(0); throw error as Error;
+    }
   } finally {
     passwordSnapshot.fill(0); saltSnapshot.fill(0); keyBlock.fill(0);
   }

@@ -21,6 +21,17 @@ interface CodedMessageFailure {
   code?: number | string;
   message: string;
 }
+interface NativeTlsEventFailure {
+  errorNumber: number;
+  errorString: string;
+  nativeCode?: number | string;
+  code?: number | string;
+  message?: string;
+}
+interface NativeTlsEventWithMessage extends MessageFailure {
+  errorNumber: number;
+  errorString: string;
+}
 export default function postgresTcpTransportTest(): void {
   describe('PostgresTcpTransport', () => {
     it('readsExactBytesAcrossFragmentedAndCoalescedDeliveries', 0, async () => {
@@ -498,6 +509,233 @@ export default function postgresTcpTransportTest(): void {
       })).assertEqual(operationFailure);
       expect(peer.closeCalls).assertEqual(1);
     });
+    it('preservesNativeTlsEventDetailsBeforeGenericConnectFailure', 0, async () => {
+      const tcp = new MockTcpSocket();
+      const tls = new MockTcpSocket();
+      const deferred = new Deferred();
+      tcp.upgradeResult = tls;
+      tls.tlsConnectResult = deferred.wait();
+      const transport = createTransport(tcp, 8);
+      await transport.connect('db.example.com', 5432, 1000);
+      transport.prepareTlsUpgrade();
+      const upgrading = failure((): Promise<void> =>
+        transport.upgradeToTls('db.example.com', 5432, verifiedTls(), 1000));
+      const event: NativeTlsEventFailure = {
+        errorNumber: 2303504, errorString: 'TLS certificate verification failed'
+      };
+      tls.emitFailure(event);
+      deferred.failWith(postgresWrapPlatformFailure({
+        code: 2303501, message: 'SSL is null'
+      } as CodedMessageFailure));
+      const tlsErr = await upgrading;
+      expect(tlsErr.kind).assertEqual(ArkDbErrorKind.Tls);
+      expect(tlsErr.nativeCode).assertEqual(2303504);
+      expect(tlsErr.message).assertEqual(
+        'PostgreSQL TLS socket error: TLS certificate verification failed');
+    });
+    it('preservesNativeTlsEventDetailsThroughPlatformAdapter', 0, async () => {
+      const tcp = new MockPlatformSocket();
+      const tls = new MockPlatformSocket();
+      tcp.upgraded = tls;
+      const event: MessageFailure = {
+        errorNumber: 2303504, errorString: 'TLS certificate verification failed', message: ''
+      } as NativeTlsEventWithMessage;
+      tls.connectError = event as BusinessError;
+      tls.connectFailure = {
+        code: 2303501, message: 'SSL is null'
+      } as CodedMessageFailure;
+      const transport = new PostgresTcpTransport(
+        new MockTcpSocketFactory(new NetworkKitPostgresTcpSocket(
+          new PassThroughTlsVerifier(), tcp)), 8, new MockTimers());
+      await transport.connect('db.example.com', 5432, 1000);
+      transport.prepareTlsUpgrade();
+      const tlsErr = await failure((): Promise<void> =>
+        transport.upgradeToTls('db.example.com', 5432, verifiedTls(), 1000));
+      expect(tlsErr.kind).assertEqual(ArkDbErrorKind.Tls);
+      expect(tlsErr.nativeCode).assertEqual(2303504);
+      expect(tlsErr.message).assertEqual(
+        'PostgreSQL TLS socket error: TLS certificate verification failed');
+    });
+    it('prefersStandardErrorFieldsAndFallsBackToNativeEventFields', 0, () => {
+      const standard: NativeTlsEventFailure = {
+        nativeCode: 'TLS_NATIVE', code: 2303501, message: 'Standard message',
+        errorNumber: 2303504, errorString: 'Event message'
+      };
+      const wrapped = postgresWrapPlatformFailure(standard);
+      expect(postgresTransportNativeCode(wrapped)).assertEqual('TLS_NATIVE');
+      expect(wrapped.message).assertEqual('Standard message');
+
+      const fallback: NativeTlsEventFailure = {
+        code: Number.NaN, message: '',
+        errorNumber: 2303504, errorString: 'Event message'
+      };
+      const wrappedFallback = postgresWrapPlatformFailure(fallback);
+      expect(postgresTransportNativeCode(wrappedFallback)).assertEqual(2303504);
+      expect(wrappedFallback.message).assertEqual('Event message');
+    });
+    it('failsClosedWhenUncodedTlsErrorPrecedesSuccessfulConnect', 0, async () => {
+      const tcp = new MockTcpSocket();
+      const tls = new MockTcpSocket();
+      const deferred = new Deferred();
+      tcp.upgradeResult = tls;
+      tls.tlsConnectResult = deferred.wait();
+      const transport = createTransport(tcp, 8);
+      await transport.connect('db.example.com', 5432, 1000);
+      transport.prepareTlsUpgrade();
+      const upgrading = failure((): Promise<void> =>
+        transport.upgradeToTls('db.example.com', 5432, verifiedTls(), 1000));
+      tls.emitFailure({ message: 'Uncoded TLS event' } as MessageFailure);
+      deferred.complete();
+      const tlsErr = await upgrading;
+      expect(tlsErr.kind).assertEqual(ArkDbErrorKind.Tls);
+      expect(tlsErr.message).assertEqual('PostgreSQL TLS socket error: Uncoded TLS event');
+      expect(tls.tlsVerifyCalls).assertEqual(0);
+      expect(tls.closeCalls).assertEqual(1);
+      expect(tls.listenerCount).assertEqual(0);
+      expect(await failure(async (): Promise<void> => { await transport.read(1); }))
+        .assertEqual(tlsErr);
+    });
+    it('failsClosedWhenNullTlsErrorPrecedesSuccessfulConnect', 0, async () => {
+      const tcp = new MockTcpSocket();
+      const tls = new MockTcpSocket();
+      const deferred = new Deferred();
+      tcp.upgradeResult = tls;
+      tls.tlsConnectResult = deferred.wait();
+      const transport = createTransport(tcp, 8);
+      await transport.connect('db.example.com', 5432, 1000);
+      transport.prepareTlsUpgrade();
+      const upgrading = failure((): Promise<void> =>
+        transport.upgradeToTls('db.example.com', 5432, verifiedTls(), 1000));
+      tls.emitFailure(null);
+      deferred.complete();
+      const tlsErr = await upgrading;
+      expect(tlsErr.kind).assertEqual(ArkDbErrorKind.Tls);
+      expect(tlsErr.message).assertEqual('PostgreSQL TLS socket error: null');
+      expect(tls.tlsVerifyCalls).assertEqual(0);
+      expect(tls.closeCalls).assertEqual(1);
+    });
+    it('allowsAbortWhileUncodedTlsErrorWaitsForConnectSettlement', 0, async () => {
+      const tcp = new MockTcpSocket();
+      const tls = new MockTcpSocket();
+      const deferred = new Deferred();
+      tcp.upgradeResult = tls;
+      tls.tlsConnectResult = deferred.wait();
+      const transport = createTransport(tcp, 8);
+      await transport.connect('db.example.com', 5432, 1000);
+      transport.prepareTlsUpgrade();
+      const upgrading = failure((): Promise<void> =>
+        transport.upgradeToTls('db.example.com', 5432, verifiedTls(), 1000));
+      tls.emitFailure({ message: 'Uncoded TLS event' } as MessageFailure);
+      const timeout = ArkDbError.timeout('Connection opening timed out.');
+      await transport.abort(timeout);
+      expect(await upgrading).assertEqual(timeout);
+      expect(tls.closeCalls).assertEqual(1);
+      expect(tls.listenerCount).assertEqual(0);
+      deferred.complete();
+      await nextTask();
+      expect(await failure(async (): Promise<void> => { await transport.read(1); }))
+        .assertEqual(timeout);
+    });
+    it('settlesUncodedTlsErrorWhenConnectPromiseNeverSettles', 0, async () => {
+      const timers = new MockTimers();
+      const tcp = new MockTcpSocket();
+      const tls = new MockTcpSocket();
+      const deferred = new Deferred();
+      tcp.upgradeResult = tls;
+      tls.tlsConnectResult = deferred.wait();
+      const transport = new PostgresTcpTransport(
+        new MockTcpSocketFactory(tcp), 8, timers);
+      await transport.connect('db.example.com', 5432, 1000);
+      transport.prepareTlsUpgrade();
+      const upgrading = failure((): Promise<void> =>
+        transport.upgradeToTls('db.example.com', 5432, verifiedTls(), 400));
+      tls.emitFailure({ message: 'Uncoded TLS event' } as MessageFailure);
+      expect(timers.activeCount).assertEqual(1);
+      expect(timers.lastTimeoutMs).assertEqual(400);
+      timers.fire();
+      const tlsErr = await upgrading;
+      expect(tlsErr.kind).assertEqual(ArkDbErrorKind.Tls);
+      expect(tlsErr.message).assertEqual('PostgreSQL TLS socket error: Uncoded TLS event');
+      expect(tls.tlsVerifyCalls).assertEqual(0);
+      expect(tls.closeCalls).assertEqual(1);
+      expect(tls.listenerCount).assertEqual(0);
+      expect(timers.activeCount).assertEqual(0);
+    });
+    it('preservesTlsConnectPromiseCodeWhenErrorEventArrivesFirst', 0, async () => {
+      const timers = new MockTimers();
+      const tcp = new MockPlatformSocket();
+      const tls = new MockPlatformSocket();
+      tcp.upgraded = tls;
+      tls.connectError = { message: 'SSL is null' } as MessageFailure as BusinessError;
+      tls.connectFailure = { code: 2303501, message: 'SSL is null' } as CodedMessageFailure as Object;
+      const transport = new PostgresTcpTransport(
+        new MockTcpSocketFactory(new NetworkKitPostgresTcpSocket(
+          new PassThroughTlsVerifier(), tcp)), 8, timers);
+      await transport.connect('db.example.com', 5432, 1000);
+      transport.prepareTlsUpgrade();
+      const tlsErr = await failure((): Promise<void> =>
+        transport.upgradeToTls('db.example.com', 5432, verifiedTls(), 1000));
+      expect(tlsErr.kind).assertEqual(ArkDbErrorKind.Tls);
+      expect(tlsErr.nativeCode).assertEqual(2303501);
+      expect(timers.activeCount).assertEqual(0);
+    });
+    it('preservesTlsConnectPromiseCodeWhenCloseFollowsUncodedErrorEvent', 0, async () => {
+      const timers = new MockTimers();
+      const tcp = new MockTcpSocket();
+      const tls = new MockTcpSocket();
+      const deferred = new Deferred();
+      tcp.upgradeResult = tls;
+      tls.tlsConnectResult = deferred.wait();
+      const transport = new PostgresTcpTransport(
+        new MockTcpSocketFactory(tcp), 8, timers);
+      await transport.connect('db.example.com', 5432, 1000);
+      transport.prepareTlsUpgrade();
+      const upgrading = failure((): Promise<void> =>
+        transport.upgradeToTls('db.example.com', 5432, verifiedTls(), 400));
+      tls.emitFailure({ message: 'Uncoded TLS event' } as MessageFailure);
+      tls.emitClose();
+      expect((await failure(async (): Promise<void> => {
+        await transport.read(1);
+      })).kind).assertEqual(ArkDbErrorKind.Protocol);
+      expect((await failure(async (): Promise<void> => {
+        await transport.write(new Uint8Array([1]));
+      })).kind).assertEqual(ArkDbErrorKind.Protocol);
+      deferred.failWith(postgresWrapPlatformFailure({
+        code: 2303501, message: 'SSL handshake error'
+      } as CodedMessageFailure));
+      const tlsErr = await upgrading;
+      expect(tlsErr.kind).assertEqual(ArkDbErrorKind.Tls);
+      expect(tlsErr.nativeCode).assertEqual(2303501);
+      expect(tls.closeCalls).assertEqual(0);
+      expect(tls.listenerCount).assertEqual(0);
+      expect(timers.activeCount).assertEqual(0);
+    });
+    it('cancelsZeroTimerIdForDeferredUncodedTlsError', 0, async () => {
+      const timers = new MockTimers(0);
+      const tcp = new MockTcpSocket();
+      const tls = new MockTcpSocket();
+      const deferred = new Deferred();
+      tcp.upgradeResult = tls;
+      tls.tlsConnectResult = deferred.wait();
+      const transport = new PostgresTcpTransport(
+        new MockTcpSocketFactory(tcp), 8, timers);
+      await transport.connect('db.example.com', 5432, 1000);
+      transport.prepareTlsUpgrade();
+      const upgrading = failure((): Promise<void> =>
+        transport.upgradeToTls('db.example.com', 5432, verifiedTls(), 400));
+      tls.emitFailure({ message: 'Uncoded TLS event' } as MessageFailure);
+      expect(timers.activeCount).assertEqual(1);
+      deferred.failWith(postgresWrapPlatformFailure({
+        code: 2303501, message: 'SSL handshake error'
+      } as CodedMessageFailure));
+      const tlsErr = await upgrading;
+      expect(tlsErr.kind).assertEqual(ArkDbErrorKind.Tls);
+      expect(tlsErr.nativeCode).assertEqual(2303501);
+      expect(timers.activeCount).assertEqual(0);
+      expect(timers.canceledIds.length).assertEqual(2);
+      expect(timers.canceledIds[0]).assertEqual(0);
+      expect(timers.canceledIds[1]).assertEqual(1);
+    });
     it('preservesPlatformNativeCodesAcrossTcpAndTlsFailures', 0, async () => {
       const tlsHandshakeError: CodedMessageFailure = {
         code: 2303501, message: 'SSL handshake error'
@@ -780,13 +1018,24 @@ class MockPlatformSocket implements PostgresPlatformTcpSocket, PostgresPlatformT
   retainedBuffer: ArrayBuffer | null = null;
   sendPromise: Promise<void> | null = null;
   syncSendError: Object | null = null;
+  connectFailure: Object | null = null;
+  connectError: BusinessError | null = null;
+  private errorListener: ((failure: BusinessError) => void) | null = null;
   onMessage(_callback: (info: socket.SocketMessageInfo) => void): void {}
   onClose(_callback: () => void): void {}
-  onError(_callback: (failure: BusinessError) => void): void {}
+  onError(callback: (failure: BusinessError) => void): void {
+    this.errorListener = callback;
+  }
   offMessage(): void {}
   offClose(): void {}
   offError(): void {}
   connect(_options: socket.TCPConnectOptions | socket.TLSConnectOptions): Promise<void> {
+    if (this.connectError !== null && this.errorListener !== null) {
+      this.errorListener(this.connectError);
+    }
+    if (this.connectFailure !== null) {
+      return Promise.reject<void>(this.connectFailure);
+    }
     return Promise.resolve();
   }
   getRemoteCertificate(): Promise<socket.X509CertRawData> {
@@ -919,6 +1168,9 @@ class MockTcpSocket implements PostgresTcpSocket, PostgresTlsSocket {
     const failure: MessageFailure = { message: 'Synthetic socket failure' };
     if (listener !== null) listener(failure);
   }
+  emitFailure(failure: Object | null): void {
+    if (this.errorListener !== null) this.errorListener(failure as Object);
+  }
   emitCodedError(code: number | string, message: string): void {
     if (this.errorListener !== null) {
       const failure: CodedMessageFailure = { code: code, message: message };
@@ -928,15 +1180,30 @@ class MockTcpSocket implements PostgresTcpSocket, PostgresTlsSocket {
 }
 class MockTimers implements ConnectionTimerPort {
   lastTimeoutMs: number = 0;
-  private handler: (() => void) | null = null;
-  nowMs(): number { return 0; }
-  schedule(handler: () => void, timeoutMs: number): number {
-    this.handler = handler;
-    this.lastTimeoutMs = timeoutMs;
-    return 1;
+  canceledIds: number[] = [];
+  private nextId: number;
+  private readonly handlers: Map<number, () => void> = new Map<number, () => void>();
+  constructor(firstId: number = 1) {
+    this.nextId = firstId;
   }
-  cancel(timerId: number): void { if (timerId === 1) this.handler = null; }
-  fire(): void { const handler = this.handler; this.handler = null; if (handler !== null) handler(); }
+  nowMs(): number { return 0; }
+  get activeCount(): number { return this.handlers.size; }
+  schedule(handler: () => void, timeoutMs: number): number {
+    const id = this.nextId;
+    this.nextId += 1;
+    this.handlers.set(id, handler);
+    this.lastTimeoutMs = timeoutMs;
+    return id;
+  }
+  cancel(timerId: number): void {
+    this.canceledIds.push(timerId);
+    this.handlers.delete(timerId);
+  }
+  fire(): void {
+    const callbacks = Array.from(this.handlers.values());
+    this.handlers.clear();
+    for (const handler of callbacks) handler();
+  }
 }
 class Deferred {
   private resolve: (() => void) | null = null;

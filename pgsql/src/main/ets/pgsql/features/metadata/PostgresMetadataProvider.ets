@@ -76,9 +76,11 @@ export class PostgresMetadataProvider implements MetadataProvider {
   async listSchemas(catalog: string): Promise<SchemaInfo[]> {
     const delegate = this.requireDelegate();
     delegate.assertDispatchable?.();
-    const requestedCatalog = validatePostgresMetadataIdentifier(catalog, 'PostgreSQL metadata catalog');
+    const requestedCatalog = validateOptionalPostgresMetadataCatalog(catalog);
     const connectedCatalog = validateConnectedCatalog(delegate.getConnectedCatalog());
-    if (requestedCatalog !== connectedCatalog) throw ArkDbError.unsupported(CROSS_CATALOG_UNSUPPORTED_MESSAGE);
+    if (requestedCatalog.length > 0 && requestedCatalog !== connectedCatalog) {
+      throw ArkDbError.unsupported(CROSS_CATALOG_UNSUPPORTED_MESSAGE);
+    }
     const result = await delegate.prepared.execute(LIST_POSTGRES_SCHEMAS_SQL, [], new QueryOptions());
     const rows = requireCompleteRows(result, 2, 'schema');
     const schemas: SchemaInfo[] = new Array<SchemaInfo>(rows.length);

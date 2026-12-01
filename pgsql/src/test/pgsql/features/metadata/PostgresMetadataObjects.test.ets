@@ -31,6 +31,7 @@ export default function postgresMetadataObjectsTest(): void {
         expectSyncValidation((): Object => validateConnectedCatalog(badConnected));
         const badProvider = new PostgresMetadataProvider(rec, (): string => badConnected);
         expect((await asyncFail((): Promise<Object> => badProvider.listSchemas('app_db'))).kind).assertEqual(ArkDbErrorKind.Validation);
+        expect((await asyncFail((): Promise<Object> => badProvider.listSchemas(''))).kind).assertEqual(ArkDbErrorKind.Validation);
       }
     });
 
@@ -78,7 +79,7 @@ export default function postgresMetadataObjectsTest(): void {
         const tp = new QueueTransport([bootFrames(0x49)]);
         const conn = openConn('alice', dbCfg, tp); await conn.connect(); tp.writes.length = 0;
         const provider = makeConnProvider(conn, cfg);
-        for (const badCat of ['', 'bad\u0000c', String.fromCharCode(0xD800), String.fromCharCode(0xDC00),
+        for (const badCat of ['bad\u0000c', String.fromCharCode(0xD800), String.fromCharCode(0xDC00),
           'a'.repeat(513), '中'.repeat(171), '🚀'.repeat(129)]) {
           expect((await asyncFail((): Promise<Object> => provider.listSchemas(badCat))).kind).assertEqual(ArkDbErrorKind.Validation);
         }
@@ -89,17 +90,20 @@ export default function postgresMetadataObjectsTest(): void {
             err.message === 'Inspecting metadata in another PostgreSQL catalog requires reconnecting to that database.').assertTrue();
         }
         expect(tp.writes.length).assertEqual(0);
-        tp.enqueue([extOk([msgRowDesc([colSpec('nspname', 2615, 2, 25), colSpec('system', 0, 0, 16)]),
-          msgDataRow(['information_schema', 't']), msgDataRow(['pg_catalog', 't']),
-          msgDataRow(['pgdata', 'f']), msgDataRow(['public', 'f']), msgCmd('SELECT 4')])]);
-        const schemas = await provider.listSchemas(expectedCatalog);
-        expect(tp.writes.length).assertEqual(5);
-        assertBytes(tp.writes[0], PostgresFrontendSerializer.parse('', LIST_POSTGRES_SCHEMAS_SQL, []));
-        expect(schemas.length === 4 &&
-          schemas[0].catalog === expectedCatalog && schemas[0].name === 'information_schema' && schemas[0].system &&
-          schemas[1].catalog === expectedCatalog && schemas[1].name === 'pg_catalog' && schemas[1].system &&
-          schemas[2].catalog === expectedCatalog && schemas[2].name === 'pgdata' && !schemas[2].system &&
-          schemas[3].catalog === expectedCatalog && schemas[3].name === 'public' && !schemas[3].system).assertTrue();
+        for (const requestedCatalog of [expectedCatalog, '']) {
+          tp.writes.length = 0;
+          tp.enqueue([extOk([msgRowDesc([colSpec('nspname', 2615, 2, 25), colSpec('system', 0, 0, 16)]),
+            msgDataRow(['information_schema', 't']), msgDataRow(['pg_catalog', 't']),
+            msgDataRow(['pgdata', 'f']), msgDataRow(['public', 'f']), msgCmd('SELECT 4')])]);
+          const schemas = await provider.listSchemas(requestedCatalog);
+          expect(tp.writes.length).assertEqual(5);
+          assertBytes(tp.writes[0], PostgresFrontendSerializer.parse('', LIST_POSTGRES_SCHEMAS_SQL, []));
+          expect(schemas.length === 4 &&
+            schemas[0].catalog === expectedCatalog && schemas[0].name === 'information_schema' && schemas[0].system &&
+            schemas[1].catalog === expectedCatalog && schemas[1].name === 'pg_catalog' && schemas[1].system &&
+            schemas[2].catalog === expectedCatalog && schemas[2].name === 'pgdata' && !schemas[2].system &&
+            schemas[3].catalog === expectedCatalog && schemas[3].name === 'public' && !schemas[3].system).assertTrue();
+        }
         await conn.close();
       }
       const rec = new RecordingPreparedExecutor();
@@ -201,7 +205,7 @@ export default function postgresMetadataObjectsTest(): void {
         new PostgresDriverCapabilities().supportsMetadata && new PostgresDriverFactory().capabilities.supportsMetadata).assertTrue();
       const idleProvider = makeConnProvider(idleConn, cfg, gate);
       for (const idleOp of [
-        (): Promise<Object> => idleProvider.listCatalogs(), (): Promise<Object> => idleProvider.listSchemas(''),
+        (): Promise<Object> => idleProvider.listCatalogs(), (): Promise<Object> => idleProvider.listSchemas('bad\u0000c'),
         (): Promise<Object> => idleProvider.listObjects(asCtx(null), asKind('bad')),
         (): Promise<Object> => idleProvider.listColumns(asCtx(null), '')
       ]) {

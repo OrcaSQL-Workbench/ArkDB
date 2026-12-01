@@ -1,0 +1,8 @@
+{
+  "@kit.CryptoArchitectureKit": {
+    "source": "src/mock/CryptoArchitectureKit.mock.ets"
+  },
+  "@ohos.security.cryptoFramework": {
+    "source": "src/mock/CryptoArchitectureKit.mock.ets"
+  }
+}

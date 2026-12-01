@@ -2,16 +2,17 @@ import { buffer } from '@kit.ArkTS';
 import { describe, expect, it } from '@ohos/hypium';
 import { ArkDbError, ArkDbErrorKind } from '@arkdb/core';
 import {
-  PostgresAuthPlatform, PostgresUtf8Encoder, base64Decode, base64Encode,
-  buildPostgresCleartextPasswordResponse, buildPostgresMd5PasswordResponse,
-  constantTimeEqual, hmacSha256, pbkdf2HmacSha256, secureRandomBytes, sha256,
-  strictUtf8Decode, strictUtf8Encode, xorBytes
+  HarmonyPostgresAuthPlatform, PostgresAuthPlatform, PostgresUtf8Encoder,
+  base64Decode, base64Encode, buildPostgresCleartextPasswordResponse,
+  buildPostgresMd5PasswordResponse, constantTimeEqual, hmacSha256,
+  pbkdf2HmacSha256, secureRandomBytes, sha256, strictUtf8Decode,
+  strictUtf8Encode, xorBytes
 } from '../../../main/ets/pgsql/auth/PostgresAuthCrypto';
 import {
   PostgresSslMode
 } from '../../../main/ets/pgsql/model/PostgresConnectionConfig';
 import {
-  PostgresPreparedPassword, preparePostgresPassword
+  DefaultPostgresScramPort, PostgresPreparedPassword, preparePostgresPassword
 } from '../../../main/ets/pgsql/auth/PostgresSaslPrep';
 export default function postgresAuthPrimitivesTest(): void {
   describe('PostgresAuthPrimitives', () => {
@@ -135,6 +136,33 @@ export default function postgresAuthPrimitivesTest(): void {
           2, 32, failing), ArkDbErrorKind.Auth);
       assertAllCleared(failing.pbkdf2Passwords);
       assertAllCleared(failing.pbkdf2Salts);
+    });
+    it('routesHarmonyPlatformPbkdf2ThroughCryptoKitKnownAnswers', 0, async () => {
+      const harmony = new HarmonyPostgresAuthPlatform();
+      const password = strictUtf8Encode('password');
+      const salt = strictUtf8Encode('salt');
+      const rfc6070 = await pbkdf2HmacSha256(password, salt, 2, 32, harmony);
+      assertHex(rfc6070,
+        'ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43');
+      assertHex(password, '70617373776f7264');
+      assertHex(salt, '73616c74');
+      rfc6070.fill(0);
+      assertHex(await pbkdf2HmacSha256(password, salt, 2, 32, harmony),
+        'ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43');
+
+      const rfc7677 = await pbkdf2HmacSha256(
+        strictUtf8Encode('pencil'), base64Decode('W22ZaJ0SNY7soEsUEjb6gQ=='), 4096, 32);
+      assertHex(rfc7677,
+        'c4a49510323ab4f952cac1fa99441939e78ea74d6be81ddf7096e87513dc615d');
+
+      const scramPort = new DefaultPostgresScramPort();
+      assertHex(await scramPort.deriveSaltedPassword(
+        strictUtf8Encode('pencil'), base64Decode('W22ZaJ0SNY7soEsUEjb6gQ=='), 4096),
+      'c4a49510323ab4f952cac1fa99441939e78ea74d6be81ddf7096e87513dc615d');
+
+      await assertAsyncFailure((): Promise<Uint8Array> =>
+        pbkdf2HmacSha256(strictUtf8Encode('unknown'), strictUtf8Encode('salt'),
+          2, 32, harmony), ArkDbErrorKind.Auth);
     });
     it('buildsLegacyMd5PayloadsFromIndependentTwoStageVectors', 0, async () => {
       await assertMd5Vector(

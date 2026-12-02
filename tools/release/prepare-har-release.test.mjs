@@ -20,6 +20,7 @@ test('prepares only exact verified assets and binds them to the clean annotated 
   assert.equal(prepared.releaseSet.verification.sampleHapByteLength, fixture.consumer.sampleHapByteLength);
   assert.equal(prepared.releaseSet.verification.sampleHapContentSha256,
     fixture.consumer.sampleHapContentSha256);
+  assert.match(prepared.releaseSet.verification.deviceEvidencePolicySha256, /^[0-9a-f]{64}$/);
   assert.deepEqual((await readdir(prepared.bundleDirectory)).sort(), [
     `${STEM}.consumer.json`, `${STEM}.har`, `${STEM}.har.sha256`,
     `${STEM}.manifest.json`, `${STEM}.readiness.json`, 'release-set.json'
@@ -29,10 +30,31 @@ test('prepares only exact verified assets and binds them to the clean annotated 
   assert.equal(loaded.assets.get(`${STEM}.har`).length, fixture.identity.byteLength);
 });
 
+test('rejects malformed device policies before release verification', async (t) => {
+  const fixture = await releaseFixture(t);
+  const policyPath = join(fixture.root, 'examples', 'mysql-device-acceptance',
+    'device-evidence-policy.json');
+  const policy = JSON.parse(await readFile(policyPath, 'utf8'));
+  policy.features = [null];
+  await writeFile(policyPath, `${JSON.stringify(policy, null, 2)}\n`);
+  let verificationStarted = false;
+  await assert.rejects(prepareHarRelease(fixture.options, {
+    ...fixture.dependencies,
+    verify: async () => {
+      verificationStarted = true;
+      return { driverTestsPassed: 183 };
+    }
+  }), /device policy features are invalid/i);
+  assert.equal(verificationStarted, false);
+});
+
 test('unimplemented drivers and tag/version mistakes fail before any build', async (t) => {
   const fixture = await releaseFixture(t);
   const dependencies = { ...fixture.dependencies, verify: () => assert.fail('No verification may run') };
-  await assert.rejects(prepareHarRelease({ ...fixture.options, driver: 'pgsql' }, dependencies), /not implemented/);
+  await assert.rejects(
+    prepareHarRelease({ ...fixture.options, driver: 'unknown' }, dependencies),
+    /not implemented/
+  );
   for (const tag of ['mysql-v2.0.0', 'v1.0.0', '../escape', 'mysql;echo injected']) {
     await assert.rejects(prepareHarRelease({ ...fixture.options, tag }, dependencies), /tag|match/i);
   }
@@ -62,6 +84,18 @@ test('rejects source or tag changes that happen while verification runs', async 
     ...second.dependencies,
     verify: async () => { second.state.tagObject = 'd'.repeat(40); return { driverTestsPassed: 183 }; }
   }), /changed/i);
+  const third = await releaseFixture(t);
+  await assert.rejects(prepareHarRelease(third.options, {
+    ...third.dependencies,
+    verify: async () => {
+      const policyPath = join(third.root, 'examples', 'mysql-device-acceptance',
+        'device-evidence-policy.json');
+      const policy = JSON.parse(await readFile(policyPath, 'utf8'));
+      policy.tlsModes = ['disable'];
+      await writeFile(policyPath, `${JSON.stringify(policy, null, 2)}\n`);
+      return { driverTestsPassed: 183 };
+    }
+  }), /device policy.*changed/i);
 });
 
 test('requires successful current runtime evidence, not compile-only or stale reports', async (t) => {

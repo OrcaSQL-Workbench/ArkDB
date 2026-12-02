@@ -173,6 +173,27 @@ const OWNED_SOURCE_ROOTS = [
     directories: MYSQL_FEATURE_DIRECTORIES
   },
   {
+    root: 'pgsql',
+    files: ['Index.ets', 'hvigorfile.ts'],
+    directories: ['src']
+  },
+  {
+    root: 'pgsql/src/main/ets',
+    directories: ['pgsql']
+  },
+  {
+    root: 'pgsql/src/main/ets/pgsql',
+    files: ['PostgresConnection.ets'],
+    directories: [
+      'api', 'auth', 'command', 'connection', 'driver', 'execution',
+      'features', 'model', 'protocol', 'transport', 'value'
+    ]
+  },
+  {
+    root: 'pgsql/src/main/ets/pgsql/features',
+    directories: ['metadata', 'prepared', 'transaction']
+  },
+  {
     root: 'tools',
     files: ROOT_TOOL_FILES.map((file) => file.slice('tools/'.length)),
     directories: OWNED_TOOL_DIRECTORIES
@@ -286,6 +307,14 @@ const FORBIDDEN_MYSQL_LONG_DATA_PATHS = [
   'mysql/src/test/mysql/command/LongData.test.ets',
   'mysql/src/test/mysql/transport/MySqlUploadPump.test.ets'
 ];
+const POSTGRES_LEAF_PATTERN =
+  '(?:model/.+\\.ets|features/prepared/PostgresParameter\\.ets|' +
+  'features/transaction/PostgresTransactionOptions\\.ets|' +
+  'protocol/PostgresProtocolConstants\\.ets|value/PostgresTypeOids\\.ets)';
+const POSTGRES_CONTRACT_MODEL_PATH =
+  new RegExp('^pgsql/src/main/ets/pgsql/' + POSTGRES_LEAF_PATTERN + '$');
+const POSTGRES_NON_LEAF_IMPLEMENTATION_PATH =
+  new RegExp('^pgsql/src/main/ets/pgsql/(?!' + POSTGRES_LEAF_PATTERN + '$).+');
 const ARCHITECTURE_POLICY = {
   forbiddenSources: FORBIDDEN_MYSQL_LEGACY_PRODUCTION_PATHS,
   ownedSourceRoots: OWNED_SOURCE_ROOTS,
@@ -294,6 +323,94 @@ const ARCHITECTURE_POLICY = {
       from: /^core\//,
       to: /^mysql\//,
       message: 'Shared core must not depend on the MySQL driver.'
+    },
+    {
+      from: /^core\//,
+      to: /^pgsql\//,
+      message: 'Shared core must not depend on database drivers.'
+    },
+    {
+      from: /^mysql\//,
+      to: /^pgsql\//,
+      transitive: true,
+      message: 'Database drivers must not depend on sibling drivers.'
+    },
+    {
+      from: /^pgsql\//,
+      to: /^mysql\//,
+      transitive: true,
+      message: 'Database drivers must not depend on sibling drivers.'
+    },
+    {
+      from: /^pgsql\/src\/main\/ets\/pgsql\/value\//,
+      to: /^pgsql\/src\/main\/ets\/pgsql\/(?!(?:value|model|protocol)\/).+/,
+      transitive: true,
+      message: 'PostgreSQL value codecs may depend only on value, model, and protocol leaves.'
+    },
+    {
+      from: /^pgsql\/src\/main\/ets\/pgsql\/api\//,
+      to: /^pgsql\/src\/main\/ets\/pgsql\/(?!(?:api\/|model\/|features\/prepared\/PostgresParameter\.ets$|features\/transaction\/PostgresTransactionOptions\.ets$)).+/,
+      message: 'PostgreSQL api may import only contract and model leaves.'
+    },
+    {
+      from: POSTGRES_CONTRACT_MODEL_PATH,
+      to: POSTGRES_NON_LEAF_IMPLEMENTATION_PATH,
+      transitive: true,
+      message: 'PostgreSQL contract and model leaves must not depend on implementations.'
+    },
+    {
+      from: /^pgsql\/src\/main\/ets\/pgsql\/auth\//,
+      to: /^pgsql\/src\/main\/ets\/pgsql\/(?!(?:auth|model|protocol)\/).+/,
+      transitive: true,
+      message: 'PostgreSQL auth primitives may depend only on auth, model, and protocol layers.'
+    },
+    {
+      from: /^pgsql\/src\/main\/ets\/pgsql\/features\/metadata\//,
+      to: /^pgsql\/src\/main\/ets\/pgsql\/(?:PostgresConnection\.ets$|connection\/|driver\/|transport\/)/,
+      transitive: true,
+      message: 'PostgreSQL metadata feature must not depend on connection, driver, or byte transport implementations.'
+    },
+    {
+      from: /^pgsql\/src\/main\/ets\/pgsql\/features\/prepared\//,
+      to: /^pgsql\/src\/main\/ets\/pgsql\/(?:PostgresConnection\.ets$|connection\/|driver\/|transport\/)/,
+      transitive: true,
+      message: 'PostgreSQL prepared feature must not depend on connection, driver, or byte transport implementations.'
+    },
+    {
+      from: /^pgsql\/src\/main\/ets\/pgsql\/features\/transaction\//,
+      to: /^pgsql\/src\/main\/ets\/pgsql\/(?:PostgresConnection\.ets$|connection\/|driver\/|transport\/)/,
+      transitive: true,
+      message: 'PostgreSQL transaction feature must not depend on connection, driver, or byte transport implementations.'
+    },
+    {
+      from: /^pgsql\/src\/main\/ets\/pgsql\/(?:protocol|transport)\//,
+      to: /^pgsql\/src\/main\/ets\/pgsql\/features\//,
+      transitive: true,
+      message: 'PostgreSQL protocol and byte transport must not depend on feature ownership.'
+    },
+    {
+      from: /^pgsql\/src\/main\/ets\/pgsql\/(?:protocol|transport)\//,
+      to: /^pgsql\/src\/main\/ets\/pgsql\/(?:PostgresConnection\.ets$|driver\/|connection\/|command\/|execution\/)/,
+      transitive: true,
+      message: 'PostgreSQL protocol and byte transport must not depend on connection or execution ownership.'
+    },
+    {
+      from: /^pgsql\/src\/main\/ets\/pgsql\/command\//,
+      to: /^pgsql\/src\/main\/ets\/pgsql\/(?:PostgresConnection\.ets$|driver\/)/,
+      transitive: true,
+      message: 'PostgreSQL command implementations must not depend on connection or driver facades.'
+    },
+    {
+      from: /^pgsql\/src\/main\/ets\/pgsql\/execution\//,
+      to: /^pgsql\/src\/main\/ets\/pgsql\/(?:PostgresConnection\.ets$|driver\/|connection\/|transport\/)/,
+      transitive: true,
+      message: 'PostgreSQL execution primitives must not depend on connection or driver facades.'
+    },
+    {
+      from: /^pgsql\/src\/main\/ets\/pgsql\/connection\//,
+      to: /^pgsql\/src\/main\/ets\/pgsql\/(?:PostgresConnection\.ets$|driver\/)/,
+      transitive: true,
+      message: 'PostgreSQL connection lifecycle must not depend on connection or driver facades.'
     },
     {
       from: /^mysql\/src\/main\/ets\/mysql\/api\//,
@@ -379,10 +496,57 @@ test('includes workspace and package Hvigor entry points in the tooling graph', 
   for (const file of [
     'hvigorfile.ts',
     'core/hvigorfile.ts',
-    'mysql/hvigorfile.ts'
+    'mysql/hvigorfile.ts',
+    'pgsql/hvigorfile.ts'
   ]) {
     assert.equal(graph.files.includes(file), true, `Missing build tooling source: ${file}`);
   }
+});
+
+test('P04, P07, P08, P09, P12A, P12B1, P14, P17, P18, P19, P20A, P20B, P22, P23, and P24 own exactly the registered PostgreSQL primitive sources', () => {
+  const graph = readArkTsGraph(ROOT);
+
+  assert.deepEqual(graph.files.filter((file) => file.startsWith('pgsql/')).sort(), [
+    'pgsql/Index.ets',
+    'pgsql/hvigorfile.ts',
+    'pgsql/src/main/ets/pgsql/PostgresConnection.ets',
+    'pgsql/src/main/ets/pgsql/api/PostgresContracts.ets',
+    'pgsql/src/main/ets/pgsql/api/PostgresPreparedContracts.ets',
+    'pgsql/src/main/ets/pgsql/api/PostgresTransactionContracts.ets',
+    'pgsql/src/main/ets/pgsql/auth/PostgresAuthCrypto.ets',
+    'pgsql/src/main/ets/pgsql/auth/PostgresSaslPrep.ets',
+    'pgsql/src/main/ets/pgsql/command/PostgresExtendedQuery.ets',
+    'pgsql/src/main/ets/pgsql/command/PostgresPortalStream.ets',
+    'pgsql/src/main/ets/pgsql/command/PostgresResultStream.ets',
+    'pgsql/src/main/ets/pgsql/command/PostgresSimpleQuery.ets',
+    'pgsql/src/main/ets/pgsql/command/PostgresStartup.ets',
+    'pgsql/src/main/ets/pgsql/command/PostgresTransactionCommand.ets',
+    'pgsql/src/main/ets/pgsql/connection/PostgresConnectionLifecycle.ets',
+    'pgsql/src/main/ets/pgsql/connection/PostgresFeatureFacades.ets',
+    'pgsql/src/main/ets/pgsql/driver/PostgresDriverFactory.ets',
+    'pgsql/src/main/ets/pgsql/execution/PostgresCommandGate.ets',
+    'pgsql/src/main/ets/pgsql/execution/PostgresExecutionController.ets',
+    'pgsql/src/main/ets/pgsql/execution/PostgresSettlements.ets',
+    'pgsql/src/main/ets/pgsql/execution/PostgresStatementDeadline.ets',
+    'pgsql/src/main/ets/pgsql/features/metadata/PostgresMetadataProvider.ets',
+    'pgsql/src/main/ets/pgsql/features/metadata/PostgresMetadataSql.ets',
+    'pgsql/src/main/ets/pgsql/features/prepared/PostgresParameter.ets',
+    'pgsql/src/main/ets/pgsql/features/prepared/PostgresParameterEncoder.ets',
+    'pgsql/src/main/ets/pgsql/features/prepared/PostgresPreparedExecutor.ets',
+    'pgsql/src/main/ets/pgsql/features/transaction/PostgresTransactionOptions.ets',
+    'pgsql/src/main/ets/pgsql/features/transaction/PostgresTransactionRunner.ets',
+    'pgsql/src/main/ets/pgsql/model/PostgresConnectionConfig.ets',
+    'pgsql/src/main/ets/pgsql/model/PostgresModels.ets',
+    'pgsql/src/main/ets/pgsql/protocol/PostgresByteCodec.ets',
+    'pgsql/src/main/ets/pgsql/protocol/PostgresMessageChannel.ets',
+    'pgsql/src/main/ets/pgsql/protocol/PostgresProtocolConstants.ets',
+    'pgsql/src/main/ets/pgsql/transport/PostgresCertificateDer.ets',
+    'pgsql/src/main/ets/pgsql/transport/PostgresDer.ets',
+    'pgsql/src/main/ets/pgsql/transport/PostgresTcpTransport.ets',
+    'pgsql/src/main/ets/pgsql/value/PostgresSqlHelpers.ets',
+    'pgsql/src/main/ets/pgsql/value/PostgresTextValueDecoder.ets',
+    'pgsql/src/main/ets/pgsql/value/PostgresTypeOids.ets'
+  ]);
 });
 
 test('R08 session feature owns its vertical production and test files', () => {
@@ -651,7 +815,10 @@ test('R12 tests use explicit production, fixture, consumer and acceptance owners
     'examples/mysql-client/entry/src/test/sample/SampleRunner.test.ets',
     'examples/mysql-device-acceptance/entry/src/test/acceptance/DeviceAcceptanceRunner.test.ets',
     'examples/mysql-device-acceptance/entry/src/test/evidence/DeviceReceiptClipboard.test.ets',
-    'examples/mysql-device-acceptance/entry/src/test/evidence/DeviceReceiptSigner.test.ets'
+    'examples/mysql-device-acceptance/entry/src/test/evidence/DeviceReceiptSigner.test.ets',
+    'examples/postgres-client/entry/src/test/consumer/PublicInterface.test.ets',
+    'examples/postgres-client/entry/src/test/sample/SampleRunner.test.ets',
+    'examples/dual-har-client/entry/src/test/consumer/DualHarIdentity.test.ets'
   ];
   const forbidden = [
     'core/src/test/ReferenceAdapter.ets',
@@ -1370,6 +1537,32 @@ test('rejects prohibited dependencies even when the graph is acyclic', () => {
     () => assertImportPolicy(graph, ARCHITECTURE_POLICY),
     /Shared core must not depend on the MySQL driver.*core\/Index\.ets -> mysql\/Index\.ets/
   );
+});
+
+test('rejects core-to-PostgreSQL and cross-driver dependencies', () => {
+  for (const [source, target, message] of [
+    ['core/Index.ets', 'pgsql/Index.ets',
+      'Shared core must not depend on database drivers.'],
+    ['mysql/Index.ets', 'pgsql/Index.ets',
+      'Database drivers must not depend on sibling drivers.'],
+    ['pgsql/Index.ets', 'mysql/Index.ets',
+      'Database drivers must not depend on sibling drivers.']
+  ]) {
+    const graph = {
+      files: ['core/Index.ets', 'mysql/Index.ets', 'pgsql/Index.ets'],
+      dependencies: {
+        'core/Index.ets': [],
+        'mysql/Index.ets': [],
+        'pgsql/Index.ets': [],
+        [source]: [target]
+      }
+    };
+
+    assert.throws(
+      () => assertImportPolicy(graph, ARCHITECTURE_POLICY),
+      new RegExp(message.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    );
+  }
 });
 
 test('rejects reverse tooling ownership imports', () => {
@@ -2282,3 +2475,125 @@ test('rejects protocol and byte transport dependencies on every feature', () => 
     }
   }
 });
+
+test('rejects PostgreSQL value codec dependencies outside value, model, and protocol leaves', () => {
+  for (const target of [
+    'pgsql/src/main/ets/pgsql/PostgresConnection.ets',
+    'pgsql/src/main/ets/pgsql/auth/PostgresAuthCrypto.ets',
+    'pgsql/src/main/ets/pgsql/transport/PostgresTcpTransport.ets'
+  ]) {
+    const source = 'pgsql/src/main/ets/pgsql/value/PostgresTextValueDecoder.ets';
+    const graph = {
+      files: [source, target],
+      dependencies: { [source]: [target], [target]: [] }
+    };
+
+    assert.throws(
+      () => assertImportPolicy(graph, ARCHITECTURE_POLICY),
+      /PostgreSQL value codecs may depend only on value, model, and protocol leaves/
+    );
+  }
+});
+
+test('enforces PostgreSQL api, parameter leaf, execution, lifecycle, and prepared feature layering', () => {
+  const cases = [
+    ['api/PostgresPreparedContracts.ets', 'features/prepared/PostgresParameterEncoder.ets',
+      /PostgreSQL api may import only contract and model leaves/],
+    ['features/prepared/PostgresParameter.ets', 'features/prepared/PostgresParameterEncoder.ets',
+      /PostgreSQL contract and model leaves must not depend on implementations/],
+    ['features/transaction/PostgresTransactionOptions.ets', 'command/PostgresSimpleQuery.ets',
+      /PostgreSQL contract and model leaves must not depend on implementations/],
+    ['auth/PostgresAuthCrypto.ets', 'connection/PostgresConnectionLifecycle.ets',
+      /PostgreSQL auth primitives may depend only on auth, model, and protocol layers/],
+    ['auth/PostgresSaslPrep.ets', 'execution/PostgresCommandGate.ets',
+      /PostgreSQL auth primitives may depend only on auth, model, and protocol layers/],
+    ['features/prepared/PostgresParameterEncoder.ets', 'transport/PostgresTcpTransport.ets',
+      /PostgreSQL prepared feature must not depend on connection, driver, or byte transport implementations/],
+    ['features/prepared/PostgresParameterEncoder.ets', 'connection/PostgresConnectionLifecycle.ets',
+      /PostgreSQL prepared feature must not depend on connection, driver, or byte transport implementations/],
+    ['features/prepared/PostgresParameterEncoder.ets', 'PostgresConnection.ets',
+      /PostgreSQL prepared feature must not depend on connection, driver, or byte transport implementations/],
+    ['protocol/PostgresByteCodec.ets', 'features/prepared/PostgresParameter.ets',
+      /PostgreSQL protocol and byte transport must not depend on feature ownership/],
+    ['transport/PostgresTcpTransport.ets', 'execution/PostgresCommandGate.ets',
+      /PostgreSQL protocol and byte transport must not depend on connection or execution ownership/],
+    ['transport/PostgresTcpTransport.ets', 'connection/PostgresConnectionLifecycle.ets',
+      /PostgreSQL protocol and byte transport must not depend on connection or execution ownership/],
+    ['execution/PostgresCommandGate.ets', 'PostgresConnection.ets',
+      /PostgreSQL execution primitives must not depend on connection or driver facades/],
+    ['execution/PostgresSettlements.ets', 'driver/PostgresDriverFactory.ets',
+      /PostgreSQL execution primitives must not depend on connection or driver facades/],
+    ['execution/PostgresSettlements.ets', 'connection/PostgresConnectionLifecycle.ets',
+      /PostgreSQL execution primitives must not depend on connection or driver facades/],
+    ['execution/PostgresExecutionController.ets', 'PostgresConnection.ets',
+      /PostgreSQL execution primitives must not depend on connection or driver facades/],
+    ['execution/PostgresExecutionController.ets', 'connection/PostgresConnectionLifecycle.ets',
+      /PostgreSQL execution primitives must not depend on connection or driver facades/],
+    ['execution/PostgresExecutionController.ets', 'transport/PostgresTcpTransport.ets',
+      /PostgreSQL execution primitives must not depend on connection or driver facades/],
+    ['execution/PostgresStatementDeadline.ets', 'PostgresConnection.ets',
+      /PostgreSQL execution primitives must not depend on connection or driver facades/],
+    ['execution/PostgresStatementDeadline.ets', 'connection/PostgresConnectionLifecycle.ets',
+      /PostgreSQL execution primitives must not depend on connection or driver facades/],
+    ['execution/PostgresStatementDeadline.ets', 'transport/PostgresTcpTransport.ets',
+      /PostgreSQL execution primitives must not depend on connection or driver facades/],
+    ['connection/PostgresConnectionLifecycle.ets', 'PostgresConnection.ets',
+      /PostgreSQL connection lifecycle must not depend on connection or driver facades/],
+    ['connection/PostgresConnectionLifecycle.ets', 'driver/PostgresDriverFactory.ets',
+      /PostgreSQL connection lifecycle must not depend on connection or driver facades/],
+    ['api/PostgresPreparedContracts.ets', 'features/prepared/PostgresPreparedExecutor.ets',
+      /PostgreSQL api may import only contract and model leaves/],
+    ['features/prepared/PostgresPreparedExecutor.ets', 'transport/PostgresTcpTransport.ets',
+      /PostgreSQL prepared feature must not depend on connection, driver, or byte transport implementations/],
+    ['features/prepared/PostgresPreparedExecutor.ets', 'connection/PostgresConnectionLifecycle.ets',
+      /PostgreSQL prepared feature must not depend on connection, driver, or byte transport implementations/],
+    ['features/prepared/PostgresPreparedExecutor.ets', 'driver/PostgresDriverFactory.ets',
+      /PostgreSQL prepared feature must not depend on connection, driver, or byte transport implementations/],
+    ['features/prepared/PostgresPreparedExecutor.ets', 'PostgresConnection.ets',
+      /PostgreSQL prepared feature must not depend on connection, driver, or byte transport implementations/],
+    ['command/PostgresExtendedQuery.ets', 'PostgresConnection.ets',
+      /PostgreSQL command implementations must not depend on connection or driver facades/],
+    ['command/PostgresExtendedQuery.ets', 'driver/PostgresDriverFactory.ets',
+      /PostgreSQL command implementations must not depend on connection or driver facades/],
+    ['command/PostgresPortalStream.ets', 'PostgresConnection.ets',
+      /PostgreSQL command implementations must not depend on connection or driver facades/],
+    ['command/PostgresPortalStream.ets', 'driver/PostgresDriverFactory.ets',
+      /PostgreSQL command implementations must not depend on connection or driver facades/],
+    ['command/PostgresStartup.ets', 'PostgresConnection.ets',
+      /PostgreSQL command implementations must not depend on connection or driver facades/],
+    ['command/PostgresStartup.ets', 'driver/PostgresDriverFactory.ets',
+      /PostgreSQL command implementations must not depend on connection or driver facades/],
+    ['command/PostgresTransactionCommand.ets', 'PostgresConnection.ets',
+      /PostgreSQL command implementations must not depend on connection or driver facades/],
+    ['command/PostgresTransactionCommand.ets', 'driver/PostgresDriverFactory.ets',
+      /PostgreSQL command implementations must not depend on connection or driver facades/],
+    ['api/PostgresTransactionContracts.ets', 'features/transaction/PostgresTransactionRunner.ets',
+      /PostgreSQL api may import only contract and model leaves/],
+    ['features/transaction/PostgresTransactionOptions.ets', 'features/transaction/PostgresTransactionRunner.ets',
+      /PostgreSQL contract and model leaves must not depend on implementations/],
+    ['features/transaction/PostgresTransactionRunner.ets', 'transport/PostgresTcpTransport.ets',
+      /PostgreSQL transaction feature must not depend on connection, driver, or byte transport implementations/],
+    ['features/transaction/PostgresTransactionRunner.ets', 'connection/PostgresConnectionLifecycle.ets',
+      /PostgreSQL transaction feature must not depend on connection, driver, or byte transport implementations/],
+    ['features/transaction/PostgresTransactionRunner.ets', 'driver/PostgresDriverFactory.ets',
+      /PostgreSQL transaction feature must not depend on connection, driver, or byte transport implementations/],
+    ['features/transaction/PostgresTransactionRunner.ets', 'PostgresConnection.ets',
+      /PostgreSQL transaction feature must not depend on connection, driver, or byte transport implementations/],
+    ['features/metadata/PostgresMetadataProvider.ets', 'transport/PostgresTcpTransport.ets',
+      /PostgreSQL metadata feature must not depend on connection, driver, or byte transport implementations/],
+    ['features/metadata/PostgresMetadataProvider.ets', 'connection/PostgresConnectionLifecycle.ets',
+      /PostgreSQL metadata feature must not depend on connection, driver, or byte transport implementations/],
+    ['features/metadata/PostgresMetadataProvider.ets', 'driver/PostgresDriverFactory.ets',
+      /PostgreSQL metadata feature must not depend on connection, driver, or byte transport implementations/],
+    ['features/metadata/PostgresMetadataProvider.ets', 'PostgresConnection.ets',
+      /PostgreSQL metadata feature must not depend on connection, driver, or byte transport implementations/]
+  ];
+  for (const [fromRel, toRel, expected] of cases) {
+    const source = `pgsql/src/main/ets/pgsql/${fromRel}`;
+    const target = `pgsql/src/main/ets/pgsql/${toRel}`;
+    const graph = { files: [source, target], dependencies: { [source]: [target], [target]: [] } };
+    assert.throws(() => assertImportPolicy(graph, ARCHITECTURE_POLICY), expected);
+  }
+});
+
+

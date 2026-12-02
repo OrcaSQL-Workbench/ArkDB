@@ -63,6 +63,8 @@ test('preserves exact core, consumer and acceptance suite registrations', () => 
   const acceptance = checkArkTsTests(
     ROOT, 'examples/mysql-device-acceptance/entry/src/test',
     'mysql-device-acceptance');
+  const postgresConsumer = checkArkTsTests(ROOT,
+    'examples/postgres-client/entry/src/test', 'postgres-client');
 
   assert.deepEqual(
     [core.testSuites, core.testCases, core.testOwners],
@@ -76,6 +78,16 @@ test('preserves exact core, consumer and acceptance suite registrations', () => 
     [acceptance.testSuites, acceptance.testCases, acceptance.testOwners],
     [3, 14, ['acceptance', 'evidence']]
   );
+  assert.deepEqual([postgresConsumer.testSuites, postgresConsumer.testCases, postgresConsumer.testOwners],
+    [2, 8, ['consumer', 'sample']]);
+});
+
+test('preserves stopped-read status and port until the read settles', () => {
+  const source = readFileSync(join(ROOT, 'examples', 'postgres-client', 'entry', 'src', 'main', 'ets', 'workers', 'postgres.worker.ets'), 'utf8');
+  const stopHandler = source.match(/if \(payload\.operation === 'stop'\) \{([\s\S]*?)\n\s*\}\n\s*let operationPending/);
+  const page = readFileSync(join(ROOT, 'examples', 'postgres-client', 'entry', 'src', 'main', 'ets', 'pages', 'Index.ets'), 'utf8');
+  assert.ok(stopHandler); assert.doesNotMatch(stopHandler[1], /closePortSafely|port\.close/);
+  assert.ok(/this\.stopping && data\.errorKind === 'cancelled'[\s\S]*Sample stopped/.test(page) && /if \(!terminate && this\.stoppingWorker === target && this\.stopTimer !== -1\)[\s\S]*?clearTimeout\(this\.stopTimer\)/.test(page) && /const timeoutStatus = this\.status\.startsWith\('Stopping sample\.\.\.'\)[\s\S]*?: this\.status;/.test(page));
 });
 
 test('rejects unowned core fixture directories', async (t) => {
@@ -329,15 +341,11 @@ test('rejects an empty public entry without freezing a historical export list', 
   assert.throws(() => checkPackage(root), /Public entry must expose named exports/);
 });
 
-test('validates a synthetic second driver without forcing the MySQL package or directory name', async (t) => {
+test('validates registered PostgreSQL without forcing MySQL package assumptions', async (t) => {
   const root = await workspaceFixture(t);
-  await independentModule(root, 'drivers\\pgsql', 'pgsql', '@arkdb/postgres');
-  const profile = JSON5.parse(readFileSync(join(root, 'build-profile.json5'), 'utf8'));
-  profile.modules.push({ name: 'pgsql', srcPath: './drivers/pgsql' });
-  await writeFile(join(root, 'build-profile.json5'), JSON.stringify(profile));
   const result = checkPackage(root, 'pgsql');
   assert.equal(result.manifest.name, '@arkdb/postgres');
-  assert.equal(result.driver.sourcePath, 'drivers/pgsql');
+  assert.equal(result.driver.sourcePath, 'pgsql');
 });
 
 test('public export parsing handles type-only exports, multiline groups and aliases', () => {
@@ -359,7 +367,7 @@ async function workspaceFixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'arkdb-package-check-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const generated = new Set(['build', '.test', 'oh_modules', 'BuildProfile.ets', 'oh-package-lock.json5']);
-  for (const name of ['core', 'mysql']) {
+  for (const name of ['core', 'mysql', 'pgsql']) {
     await cp(join(ROOT, name), join(root, name), {
       recursive: true, filter: (file) => !generated.has(basename(file))
     });

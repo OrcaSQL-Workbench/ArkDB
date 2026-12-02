@@ -5,12 +5,14 @@
 This is the engineering-preview source architecture for `@arkdb/mysql` 1.1.0 with
 `@arkdb/core` 1.1.0. The published `mysql-v1.0.1` and `mysql-v1.0.2` previews
 remain immutable standalone HARs; their tags and bytes are not changed by this
-release. PostgreSQL is not implemented.
+release. `@arkdb/postgres` 1.0.0 implements its own protocol and optional
+features but remains unreleased; local checks are not live/device validation.
 
 | Module | Owns |
 | --- | --- |
 | `core` / `@arkdb/core` | One runtime error identity, portable results and server information, minimal connections, optional capability interfaces, deadlines and HarmonyOS diagnostics |
 | `mysql` / `@arkdb/mysql` | MySQL options/TLS posture, wire protocol, authentication, native columns/server information, SQL, context aliases, control-session cancellation, opt-in statement deadlines, bounded prepared long-data upload and vendor metrics |
+| `pgsql` / `@arkdb/postgres` | PostgreSQL configuration, protocol, authentication, TLS, results, streaming, transactions, cancellation and catalog metadata; no server metrics |
 | Driver-local `arkdb-package.json` | Tooling-only shared/driver classification and driver-owned verification declaration; not an OHPM schema extension |
 | `tools` | Dependency discovery, source/import constraints and exact-archive verification/distribution |
 
@@ -490,12 +492,25 @@ acquire this MySQL-specific field.
 
 `ArkDbError` has one owner inside a delivery, so its public entry and driver
 implementation use the same constructor. Separately assembled standalone driver
-HARs do not automatically share constructors; their coexistence is not established
-by a single-driver build. A source composition includes core once for all selected
-adapters. Native codes may
+HARs embed separate core copies; they do not share constructor identity. The
+dedicated dual-HAR consumer compiles the exact local MySQL and PostgreSQL HARs
+together in one app, with package-specific factories. Its required offline
+Hypium case exercises each package's factory, result/error identity and
+unconnected-query failure. This establishes only compilation and offline
+package-identity behavior for those artifacts and this local toolchain.
+The app's runtime page separately exercises Worker message delivery
+and package-local errors, state isolation, replacement, and acknowledged
+shutdown on an API-24 target. Unexpected and late messages remain fatal, and shutdown cleanup waits
+for every Worker exit; if forced exit cannot be confirmed, the example blocks
+retries until restart. Compilation and offline package-identity checks alone
+do not establish runtime Worker behavior. No check establishes system-wide constructor identity or live
+server/device compatibility. Source composition includes core once for all
+selected adapters. Native codes may
 be numeric or textual in `nativeCode`, and SQLSTATE is independent. The numeric
 `code` compatibility field is retained on the same error constructor. MySQL
-preserves its numeric error codes and SQLSTATE. Unsupported operations use an explicit missing
+preserves its numeric server error codes, SQLSTATE, and `'TLS_HOSTNAME_MISMATCH'`;
+PostgreSQL preserves server SQLSTATEs, driver TLS/cancellation identifiers, and
+TCP/TLS/certificate platform error codes. Unsupported operations use an explicit missing
 feature or `Unsupported` error, never a success-shaped no-op.
 
 Generic metrics are named gauge/counter measurements with units, exact values
@@ -574,22 +589,31 @@ textual identifiers available through `nativeCode`.
 Native streaming converts portable events at the adapter seam: MySQL callbacks
 retain required warning/insert-id defaults, while `features.streaming` leaves
 unreported identifiers absent. The `ServerMetricsProvider` alias remains
-MySQL-specific. `ServerFamily.PostgreSQL` is a reserved compatibility value,
-not a database implementation or a core engine enum. Consumer applications
+MySQL-specific. `ServerFamily.PostgreSQL` is a legacy compatibility value,
+not the PostgreSQL implementation or a core engine enum. Consumer applications
 must still restore and rebuild dependencies when replacing their HAR;
 source compatibility is not a claim of binary interchangeability.
 
 Validation is split by evidence type. Node regressions check registration,
-dependency graphs and synthetic archive/release handling. Actual native suites
-compile and exercise the shared adapter and MySQL protocol/lifecycle behavior.
-The isolated consumer restores one exact HAR with an empty cache and unavailable
-registry, compiles packaged examples and the sample HAP, then separately restores
-test-only dependencies and checks driver-created error identity.
+dependency graphs and synthetic archive/release handling. Native suites
+compile and exercise the shared contracts and each selected driver's protocol/lifecycle behavior.
+The single-driver isolated consumer restores one exact HAR with an empty cache
+and unavailable registry, compiles packaged examples and the sample HAP, then
+separately restores test-only dependencies and checks driver-created error
+identity. The dual-HAR consumer stages both exact local HARs in a fresh app,
+restores without a package registry, compiles both package imports, and requires
+the named offline factory/result/error identity case to pass.
+Each successful run outputs a unique HAP path and SHA-256; failed runs return
+no artifact. These are not Worker dispatch or lifecycle-isolation evidence.
+Each HAR retains its own
+embedded core constructors; no shared `ArkDbError` identity is assumed.
 The compatibility consumer exercises the published factory/connection/provider
 signatures, native scalar/column/stream types, numeric codes, defaults and old
 data literals against the original 1.0.1 HAR and the new one-file candidate.
 Native test launching first generates each HAR's current BuildProfile and refreshes the
 registered source directory's unit cache; it does not depend on IDE leftovers.
 Neither local mock networking nor these artifact checks establishes device
-interoperability, PostgreSQL support or a three-HAR MySQL/PostgreSQL application.
+interoperability, a PostgreSQL version compatibility matrix or live PostgreSQL
+compatibility. The dual-HAR check is limited to the exact local candidate
+archives and offline host tests; it does not establish runtime Worker dispatch.
 Do not reuse published 1.0.1 evidence as evidence for this architecture.

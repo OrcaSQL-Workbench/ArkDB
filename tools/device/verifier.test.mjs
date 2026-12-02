@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync, sign as signPayload } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { link, mkdir, readFile, readdir, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
+import ts from 'typescript';
 import { prepareHarRelease, readReleaseBundle } from '../prepare-har-release.mjs';
 import { releaseFixture } from '../test-fixtures/har-release.mjs';
 import { sha256 } from '../package-har.mjs';
 import { deviceSampleFingerprint, sampleFingerprint } from '../test-consumer.mjs';
 import { hapSigningContentFingerprint } from '../hap-content.mjs';
+import * as deviceContracts from './contracts.mjs';
 import {
   deviceEvidenceArguments, prepareDeviceEvidence, verifyDeviceEvidence, verifyDeviceReceiptEnvelope
 } from '../verify-device-evidence.mjs';
@@ -19,7 +21,12 @@ const LEGACY_CASE_MANIFEST_SHA256 =
   '11d13bcd0c5677228342da2e95b894122627bda7fcc8e1dab16a26b6acf3705b';
 
 async function deviceFixture(t, overrides = {}) {
-  const fixture = await releaseFixture(t);
+  const driver = overrides.driver ?? 'mysql';
+  const fixture = await releaseFixture(t, driver);
+  if (overrides.legacyWithoutPolicy) {
+    await rm(join(fixture.root, 'examples', 'mysql-device-acceptance',
+      'device-evidence-policy.json'));
+  }
   const bundle = await prepareHarRelease(fixture.options, fixture.dependencies);
   const keyPair = generateKeyPairSync('ed25519');
   const publicKeySpki = Buffer.from(keyPair.publicKey.export({ format: 'der', type: 'spki' }));
@@ -43,6 +50,7 @@ async function deviceFixture(t, overrides = {}) {
     async buildHarness(options) {
       assert.equal(sha256(options.artifactBytes), fixture.identity.sha256);
       assert.equal(options.artifactBytes.length, fixture.identity.byteLength);
+      assert.equal(options.artifactFileName, driver === 'pgsql' ? 'postgres.har' : 'mysql.har');
       assert.equal(options.bindingSource.includes(privateKeyPkcs8.toString('base64')), true);
       assert.match(options.bindingSource, /privateKeyPkcs8Base64/);
       assert.match(options.bindingSource, /consumerFingerprint/);
@@ -52,7 +60,7 @@ async function deviceFixture(t, overrides = {}) {
     ...overrides.dependencies
   };
   const prepared = await prepareDeviceEvidence({
-    root: fixture.root, driver: 'mysql', bundleDirectory: bundle.bundleDirectory
+    root: fixture.root, driver, bundleDirectory: bundle.bundleDirectory
   }, dependencies);
   return { fixture, bundle, keyPair, publicKeySpki, privateKeyPkcs8, hapBytes, prepared };
 }
@@ -64,7 +72,7 @@ async function prepareAdditionalDeviceChallenge(f, challengeFill) {
     Buffer.alloc(32, challengeFill + 1),
     Buffer.alloc(32, challengeFill + 2)
   ];
-  return await prepareDeviceEvidence({
+  const prepared = await prepareDeviceEvidence({
     root: f.fixture.root,
     driver: 'mysql',
     bundleDirectory: f.bundle.bundleDirectory
@@ -84,6 +92,7 @@ async function prepareAdditionalDeviceChallenge(f, challengeFill) {
       await writeFile(hapPath, f.hapBytes, { flag: 'wx' });
     }
   });
+  return { ...prepared, keyPair };
 }
 
 function artifactDependencies(overrides = {}) {
@@ -141,6 +150,228 @@ test('preserves the historical schema-1 case manifest bytes after moving the har
   assert.equal(sha256(bytes), LEGACY_CASE_MANIFEST_SHA256);
 });
 
+test('resolves policy from registered driver consumers and rejects cross-driver reuse', async () => {
+  const mysql = await deviceContracts.readDeviceEvidenceContract(process.cwd(), 'mysql');
+  assert.equal(mysql.policy.driver, 'mysql');
+  assert.equal(mysql.policy.caseManifestFile, 'device-acceptance-cases.json');
+  assert.throws(() => deviceContracts.parseDeviceEvidencePolicy(mysql.policyBytes, 'pgsql'),
+    /registered driver/i);
+  const legacy = await deviceContracts.loadSealedDeviceEvidenceContract(
+    process.cwd(), 'mysql', undefined);
+  assert.deepEqual(legacy.policy, mysql.policy);
+  const postgres = await deviceContracts.readDeviceEvidenceContract(process.cwd(), 'pgsql');
+  assert.equal(postgres.policy.schemaVersion, 2);
+  assert.equal(postgres.policy.driver, 'pgsql');
+  assert.equal(postgres.policy.suiteId, 'arkdb.postgresql.device-acceptance');
+  assert.deepEqual(postgres.policy.serverFamilies, ['PostgreSQL']);
+  assert.deepEqual(postgres.policy.authPlugins, ['scram-sha-256']);
+  assert.deepEqual(postgres.policy.tlsModes, ['verify_full']);
+  assert.deepEqual(postgres.policy.profiles.map((profile) => profile.id),
+    ['P15', 'P16', 'P17', 'P18']);
+  assert.deepEqual(postgres.policy.profiles.map((profile) => profile.serverVersionPrefix),
+    ['15.', '16.', '17.', '18.']);
+  assert.deepEqual(postgres.cases.caseIds, [
+    'tls_identity', 'tls_hostname_mismatch', 'server_error', 'prepared_values',
+    'authorized_schema', 'cancellation', 'cleanup'
+  ]);
+  assert.throws(() => deviceContracts.parseDeviceEvidencePolicy(postgres.policyBytes, 'mysql'),
+    /registered driver/i);
+  await assert.rejects(
+    deviceContracts.loadSealedDeviceEvidenceContract(process.cwd(), 'pgsql', undefined),
+    /has no compatible device evidence policy/i
+  );
+  const sealed = await deviceContracts.loadSealedDeviceEvidenceContract(
+    process.cwd(), 'pgsql', postgres.policySha256);
+  assert.deepEqual(sealed.policy, postgres.policy);
+  await assert.rejects(
+    deviceContracts.loadSealedDeviceEvidenceContract(process.cwd(), 'pgsql', 'a'.repeat(64)),
+    /differs from the sealed release/i
+  );
+});
+
+test('validates signed PostgreSQL receipts against the registered device policy', async () => {
+  const contract = await deviceContracts.readDeviceEvidenceContract(process.cwd(), 'pgsql');
+  const keyPair = generateKeyPairSync('ed25519');
+  const publicKeySpki = Buffer.from(keyPair.publicKey.export({ format: 'der', type: 'spki' }));
+  const createdAt = '2026-11-01T00:00:00.000Z';
+  const expiresAt = '2026-11-02T00:00:00.000Z';
+  const completedAt = '2026-11-01T00:00:02.000Z';
+  const challenge = {
+    schemaVersion: 2,
+    publicKeySpkiBase64: publicKeySpki.toString('base64'),
+    publicKeySpkiSha256: sha256(publicKeySpki),
+    challengeId: '1'.repeat(32),
+    sourceCommit: '2'.repeat(40),
+    artifactSha256: '3'.repeat(64),
+    consumerFingerprint: '4'.repeat(64),
+    acceptanceFingerprint: '5'.repeat(64),
+    caseIds: contract.cases.caseIds,
+    createdAt,
+    expiresAt
+  };
+  const receipt = {
+    schemaVersion: 2,
+    profile: 'P17',
+    features: [],
+    runId: challenge.challengeId,
+    sourceCommit: challenge.sourceCommit,
+    sourceClean: true,
+    harSha256: challenge.artifactSha256,
+    consumerFingerprint: challenge.consumerFingerprint,
+    acceptanceFingerprint: challenge.acceptanceFingerprint,
+    hapSha256: '6'.repeat(64),
+    apiVersion: 24,
+    deviceClass: 'tablet',
+    serverVersion: '17.12',
+    tlsMode: 'verify_full',
+    authPlugin: 'scram-sha-256',
+    challengeIssuedAt: createdAt,
+    challengeExpiresAt: expiresAt,
+    startedAt: '2026-11-01T00:00:01.000Z',
+    completedAt,
+    operatorEvidenceId: 'P29-device-test',
+    cases: contract.cases.caseIds.map((id) => ({ id, status: 'pass', durationMs: 1 }))
+  };
+  const validate = (value) => {
+    const payload = JSON.stringify(value);
+    const envelope = {
+      schemaVersion: 1,
+      kind: 'arkdb-device-acceptance-envelope',
+      payload,
+      signature: {
+        algorithm: 'Ed25519',
+        publicKeySpkiBase64: publicKeySpki.toString('base64'),
+        valueBase64: signPayload(null, Buffer.from(payload, 'utf8'), keyPair.privateKey)
+          .toString('base64')
+      }
+    };
+    return deviceContracts.validateReceipt(envelope, value, challenge, contract.cases,
+      new Date(completedAt), contract.policy);
+  };
+  assert.doesNotThrow(() => validate(receipt));
+  for (const [profile, serverVersion] of [
+    ['P15', '15.20'], ['P16', '16.16'], ['P17', '17.12'], ['P18', '18.7']
+  ]) {
+    assert.doesNotThrow(() => validate({ ...receipt, profile, serverVersion }));
+    assert.throws(() => validate({ ...receipt, profile, serverVersion: '19.0' }), /binding/i);
+  }
+  assert.throws(() => validate({ ...receipt, profile: 'P19' }), /binding/i);
+  assert.throws(() => validate({ ...receipt, serverVersion: '15.20' }), /binding/i);
+  assert.throws(() => validate({ ...receipt, tlsMode: 'required' }), /binding/i);
+  assert.throws(() => validate({ ...receipt, authPlugin: 'cleartext' }), /binding/i);
+});
+
+test('keeps the PostgreSQL runtime manifest aligned with the registered policy', async () => {
+  const contract = await deviceContracts.readDeviceEvidenceContract(process.cwd(), 'pgsql');
+  const source = await readFile(join(contract.deviceConsumerDirectory, 'entry', 'src',
+    'main', 'ets', 'sample', 'DeviceAcceptanceManifest.ets'), 'utf8');
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
+  }).outputText;
+  const module = { exports: {} };
+  new Function('module', 'exports', compiled)(module, module.exports);
+  const runtime = module.exports;
+  assert.equal(runtime.DEVICE_ACCEPTANCE_SUITE_ID, contract.cases.suiteId);
+  assert.deepEqual(runtime.DEVICE_ACCEPTANCE_CASE_IDS, contract.cases.caseIds);
+  assert.deepEqual(runtime.DEVICE_ACCEPTANCE_DEVICE_TYPES, contract.cases.runtime.deviceTypes);
+  assert.equal(runtime.DEVICE_ACCEPTANCE_MINIMUM_SDK, contract.cases.runtime.minimumSdkApiVersion);
+  assert.deepEqual(runtime.DEVICE_ACCEPTANCE_PROFILES,
+    contract.policy.profiles.map((profile) => profile.id));
+});
+
+test('rejects non-string policy features and profile IDs', async () => {
+  const { policyBytes } = await deviceContracts.readDeviceEvidenceContract(
+    process.cwd(), 'mysql');
+  const nonStringFeature = JSON.parse(policyBytes.toString('utf8'));
+  nonStringFeature.features[0] = null;
+  assert.throws(
+    () => deviceContracts.parseDeviceEvidencePolicy(
+      Buffer.from(JSON.stringify(nonStringFeature)), 'mysql'),
+    /Device policy features are invalid/
+  );
+
+  const nonStringProfileId = JSON.parse(policyBytes.toString('utf8'));
+  nonStringProfileId.profiles[0].id = 1;
+  assert.throws(
+    () => deviceContracts.parseDeviceEvidencePolicy(
+      Buffer.from(JSON.stringify(nonStringProfileId)), 'mysql'),
+    /Device policy profile selection is invalid/
+  );
+});
+
+test('requires bounded server-version prefixes in version 2 policy profiles', async () => {
+  const { policyBytes } = await deviceContracts.readDeviceEvidenceContract(process.cwd(), 'pgsql');
+  for (const prefix of ['', null, '17.*', '17\n', 17]) {
+    const policy = JSON.parse(policyBytes.toString('utf8'));
+    policy.profiles[2].serverVersionPrefix = prefix;
+    assert.throws(() => deviceContracts.parseDeviceEvidencePolicy(
+      Buffer.from(JSON.stringify(policy)), 'pgsql'), /Device policy profile selection is invalid/);
+  }
+  const missing = JSON.parse(policyBytes.toString('utf8'));
+  delete missing.profiles[2].serverVersionPrefix;
+  assert.throws(() => deviceContracts.parseDeviceEvidencePolicy(
+    Buffer.from(JSON.stringify(missing)), 'pgsql'), /Device policy profile has an invalid property set/);
+  const legacy = JSON.parse(policyBytes.toString('utf8'));
+  legacy.schemaVersion = 1;
+  assert.throws(() => deviceContracts.parseDeviceEvidencePolicy(
+    Buffer.from(JSON.stringify(legacy)), 'pgsql'), /Device policy profile has an invalid property set/);
+});
+
+test('prepares digest-less legacy MySQL evidence when its policy file is absent', async (t) => {
+  const f = await deviceFixture(t, { legacyWithoutPolicy: true });
+  assert.equal(f.bundle.releaseSet.verification.deviceEvidencePolicySha256, undefined);
+  assert.equal(existsSync(join(f.fixture.root, 'examples', 'mysql-device-acceptance',
+    'device-evidence-policy.json')), false);
+  const contract = await deviceContracts.loadSealedDeviceEvidenceContract(
+    f.fixture.root, 'mysql', undefined);
+  assert.equal(contract.policySha256, undefined);
+  assert.deepEqual(contract.policy.serverFamilies, ['MySQL']);
+  await assert.rejects(
+    deviceContracts.loadSealedDeviceEvidenceContract(f.fixture.root, 'mysql', 'a'.repeat(64)),
+    { code: 'ENOENT' }
+  );
+  assert.equal(f.prepared.challenge.state, 'issued');
+  const verificationTime = { now: () => new Date('2026-11-01T01:00:00.000Z') };
+  const verify = async (prepared, challenge, keyPair, name) => {
+    await writeFile(prepared.challengePath, `${JSON.stringify(challenge, null, 2)}\n`);
+    const receiptPath = join(f.fixture.root, `${name}-receipt.json`);
+    await writeFile(receiptPath,
+      `${JSON.stringify(passingEnvelope(challenge, keyPair.privateKey))}\n`);
+    return await verifyDeviceEvidence({
+      root: f.fixture.root, driver: 'mysql', bundleDirectory: f.bundle.bundleDirectory,
+      receiptPath, confirmPhysicalDevice: true, confirmAuthorizedSchema: true
+    }, verificationTime);
+  };
+  const acceptedSchema2 = await verify(f.prepared, f.prepared.challenge,
+    f.keyPair, 'legacy-no-policy-schema-2');
+  assert.equal(acceptedSchema2.record.schemaVersion, 2);
+
+  const sibling = await prepareAdditionalDeviceChallenge(f, 0x54);
+  const legacySchema1 = schema1Challenge(sibling.challenge);
+  const acceptedSchema1 = await verify(sibling, legacySchema1, sibling.keyPair,
+    'legacy-no-policy-schema-1');
+  assert.equal(acceptedSchema1.record.schemaVersion, 1);
+});
+
+test('sealed release binds the driver-owned policy without changing legacy case-manifest bytes', async (t) => {
+  const f = await deviceFixture(t);
+  const policyPath = join(f.fixture.root, 'examples', 'mysql-device-acceptance',
+    'device-evidence-policy.json');
+  const policyBytes = await readFile(policyPath);
+  assert.equal(f.bundle.releaseSet.verification.deviceEvidencePolicySha256, sha256(policyBytes));
+  const policy = JSON.parse(policyBytes.toString('utf8'));
+  policy.tlsModes = ['disable'];
+  await writeFile(policyPath, `${JSON.stringify(policy, null, 2)}\n`);
+  const receiptPath = join(f.fixture.root, 'tampered-policy-receipt.json');
+  await writeFile(receiptPath, `${JSON.stringify(passingEnvelope(
+    f.prepared.challenge, f.keyPair.privateKey
+  ))}\n`);
+  await assert.rejects(verifyDeviceEvidence({
+    root: f.fixture.root, driver: 'mysql', bundleDirectory: f.bundle.bundleDirectory,
+    receiptPath, confirmPhysicalDevice: true, confirmAuthorizedSchema: true
+  }), /policy differs from the sealed release/i);
+});
+
 test('keeps device selection contracts while removing duplicate helper surface', async () => {
   const manifestSource = await readFile(join(process.cwd(), 'examples',
     'mysql-device-acceptance', 'entry', 'src', 'main', 'ets', 'sample',
@@ -151,7 +382,8 @@ test('keeps device selection contracts while removing duplicate helper surface',
   assert.doesNotMatch(manifestSource, /\bDEVICE_ACCEPTANCE_SERVER_FAMILIES\b/);
   assert.doesNotMatch(cli, /\bdeviceEvidenceCaseManifestPath\b/);
   assert.doesNotMatch(cli, /\bCASE_MANIFEST\b/);
-  assert.match(contracts, /export const DEVICE_PROFILES = \['M1', 'M2', 'M3', 'M4'\]/);
+  assert.doesNotMatch(contracts, /export const DEVICE_(?:PROFILES|FEATURES)\s*=/);
+  assert.match(contracts, /parseDeviceEvidencePolicy/);
   assert.match(contracts, /\bserverFamilies\b/);
   assert.match(contracts, /\['MySQL'\]/);
 });
@@ -1417,6 +1649,13 @@ test('binds the case manifest only into the device acceptance fingerprint', asyn
 
 test('parses only explicit preparation and artifact-validation commands', () => {
   assert.deepEqual(deviceEvidenceArguments([
+    'prepare', '--driver', 'pgsql', '--bundle', 'dist\\pgsql-v1.0.0'
+  ]), {
+    command: 'prepare', driver: 'pgsql', bundleDirectory: 'dist\\pgsql-v1.0.0'
+  });
+  assert.throws(() => deviceEvidenceArguments(['prepare', '--driver', 'pgsql', '--invalid']),
+    /Usage: prepare \[--driver DRIVER\] --bundle DIRECTORY/);
+  assert.deepEqual(deviceEvidenceArguments([
     'prepare', '--driver', 'mysql', '--bundle', 'dist\\mysql-v1.0.2'
   ]), {
     command: 'prepare', driver: 'mysql', bundleDirectory: 'dist\\mysql-v1.0.2'
@@ -1437,17 +1676,127 @@ test('parses only explicit preparation and artifact-validation commands', () => 
     features: ['procedures', 'sha256'],
     outPath: 'device-verified.json'
   });
+  assert.deepEqual(deviceEvidenceArguments([
+    '--receipt', 'device-receipt.json', '--manifest', 'postgres.manifest.json',
+    '--consumer', 'postgres.consumer.json', '--hap', 'signed-entry.hap',
+    '--profile', 'PG_BASE', '--features', 'jsonb', '--out', 'device-verified.json'
+  ]).profile, 'PG_BASE');
   for (const argv of [
     [],
     ['prepare', '--driver', 'mysql'],
     ['--receipt', 'receipt.json', '--manifest', 'manifest.json'],
     ['--receipt', 'receipt.json', '--manifest', 'manifest.json', '--consumer', 'consumer.json',
-      '--hap', 'signed.hap', '--profile', 'M1', '--features', 'procedures', '--out', 'out.json'],
+      '--hap', 'signed.hap', '--profile', 'invalid profile', '--out', 'out.json'],
     ['--receipt', 'receipt.json', '--manifest', 'manifest.json', '--consumer', 'consumer.json',
-      '--hap', 'signed.hap', '--profile', 'M4', '--features', 'unknown', '--out', 'out.json'],
+      '--hap', 'signed.hap', '--profile', 'M1', '--features', 'unknown_feature!', '--out', 'out.json'],
     ['prepare', '--bundle', 'dist', '--bundle', 'other']
   ]) assert.throws(() => deviceEvidenceArguments(argv),
     /Usage|explicit|repeated|driver|profile|feature/i);
+});
+
+// Synthetic HAR and receipt, with mocked build and HAP signature; no device or server is exercised.
+test('verifies a sealed PostgreSQL policy and signed receipt before consuming its challenge', async (t) => {
+  const hapBytes = readFileSync(join(import.meta.dirname, '..', 'test-fixtures', 'mysql-client-real.hap'));
+  let stagedHar;
+  let builds = 0;
+  const f = await deviceFixture(t, {
+    driver: 'pgsql', hapBytes,
+    dependencies: {
+      buildHarness: undefined,
+      runOhpm(args, { cwd }) {
+        assert.deepEqual(args, ['install', '--all']);
+        stagedHar = readFileSync(join(cwd, 'dependency', 'postgres.har'));
+        assert.equal(existsSync(join(cwd, 'dependency', 'mysql.har')), false);
+        return { status: 0, output: '' };
+      },
+      runHvigor(args, { cwd }) {
+        builds++;
+        const output = join(cwd, 'entry', 'build', 'default', 'outputs', 'default');
+        mkdirSync(output, { recursive: true });
+        writeFileSync(join(output, 'entry-default-unsigned.hap'), hapBytes);
+        return { status: 0, output: 'BUILD SUCCESSFUL' };
+      }
+    }
+  });
+  assert.equal(builds, 1);
+  assert.equal(sha256(stagedHar), f.fixture.identity.sha256);
+  assert.equal(stagedHar.length, f.fixture.identity.byteLength);
+  const challenge = f.prepared.challenge;
+  const policyPath = join(f.fixture.root, 'examples', 'postgres-device-acceptance',
+    'device-evidence-policy.json');
+  const policyBytes = await readFile(policyPath);
+  assert.equal(JSON.parse(policyBytes).schemaVersion, 2);
+  assert.equal(f.bundle.releaseSet.driver, 'pgsql');
+  assert.equal(f.bundle.releaseSet.verification.deviceEvidencePolicySha256, sha256(policyBytes));
+  assert.equal(challenge.state, 'issued');
+  assert.equal(challenge.artifactSha256, f.fixture.identity.sha256);
+  assert.equal(challenge.acceptanceFingerprint, deviceSampleFingerprint(f.fixture.root, 'pgsql'));
+
+  const hapPath = join(f.fixture.root, 'synthetic-signed-entry.hap');
+  await writeFile(hapPath, f.hapBytes);
+  const receiptPath = join(f.fixture.root, 'postgres-receipt.json');
+  const envelope = specEnvelope(challenge, f.keyPair.privateKey, sha256(f.hapBytes), 'P17');
+  const receipt = {
+    ...JSON.parse(envelope.payload),
+    serverVersion: '17.12',
+    tlsMode: 'verify_full',
+    authPlugin: 'scram-sha-256'
+  };
+  const writeReceipt = async (serverVersion) => {
+    resign(envelope, { ...receipt, serverVersion }, f.keyPair.privateKey);
+    await writeFile(receiptPath, `${JSON.stringify(envelope)}\n`);
+  };
+  const options = {
+    root: f.fixture.root, receiptPath,
+    manifestPath: join(f.bundle.bundleDirectory, 'arkdb-postgres-1.0.0.manifest.json'),
+    consumerPath: join(f.bundle.bundleDirectory, 'arkdb-postgres-1.0.0.consumer.json'),
+    hapPath, profile: 'P17', features: [],
+    outPath: join(f.fixture.root, 'postgres-verified.json')
+  };
+  let signatureChecks = 0;
+  const dependencies = artifactDependencies({
+    now: () => new Date('2026-11-01T01:00:00.000Z'),
+    async verifyHapSignature() {
+      signatureChecks++;
+      return { certificateSha256: 'a'.repeat(64), profileSha256: 'b'.repeat(64) };
+    }
+  });
+  const stateDirectory = dirname(f.prepared.challengePath);
+  const acceptedPath = join(stateDirectory, `${challenge.challengeId}.accepted.json`);
+  const assertUnconsumed = () => {
+    assert.equal(existsSync(f.prepared.challengePath), true);
+    for (const suffix of ['verifying', 'accepted', 'rejected', 'claim']) {
+      assert.equal(existsSync(join(stateDirectory, `${challenge.challengeId}.${suffix}.json`)), false);
+    }
+    assert.equal(existsSync(f.prepared.workDirectory), true);
+    assert.equal(existsSync(options.outPath), false);
+  };
+  await writeReceipt('17.12');
+  await writeFile(policyPath, Buffer.concat([policyBytes, Buffer.from('\n')]));
+  await assert.rejects(deviceEvidence.verifyDeviceEvidenceArtifacts(options, dependencies),
+    /differs from the sealed release/i);
+  assertUnconsumed();
+  await writeFile(policyPath, policyBytes);
+
+  await writeReceipt('15.20');
+  await assert.rejects(deviceEvidence.verifyDeviceEvidenceArtifacts(options, dependencies), /identity differs/i);
+  assertUnconsumed();
+  assert.equal(signatureChecks, 0);
+
+  await writeReceipt('17.12');
+  const verified = await deviceEvidence.verifyDeviceEvidenceArtifacts(options, dependencies);
+  assert.equal(signatureChecks, 1);
+  assert.equal(verified.record.hapSha256, sha256(f.hapBytes));
+  assert.equal(verified.record.hapSigningCertificateSha256, 'a'.repeat(64));
+  assert.equal(verified.record.hapSigningProfileSha256, 'b'.repeat(64));
+  assert.equal(verified.record.hardwareAttested, false);
+  assert.equal(verified.record.physicalDeviceAttestedByOperator, false);
+  assert.equal(verified.record.authorizedSchemaAttestedByOperator, false);
+  assert.deepEqual(JSON.parse(await readFile(options.outPath, 'utf8')), verified.record);
+  assert.equal(existsSync(f.prepared.challengePath), false);
+  assert.equal(existsSync(acceptedPath), true);
+  assert.equal(JSON.parse(await readFile(acceptedPath, 'utf8')).challenge.challengeId, challenge.challengeId);
+  assert.equal(existsSync(f.prepared.workDirectory), false);
 });
 
 test('validates the actual signed HAP and complete receipt provenance before external evidence', async (t) => {
@@ -1547,8 +1896,10 @@ test('runs the official HAP signature verifier and binds its certificate evidenc
       const snapshotPath = args[4];
       assert.notEqual(snapshotPath, hapPath);
       assert.deepEqual(readFileSync(snapshotPath), f.hapBytes);
+      assert.equal(basename(args[args.indexOf('-outCertChain') + 1]),
+        'certificate-chain.cer');
       assert.deepEqual(args.slice(-2), ['-inForm', 'zip']);
-      writeFileSync(args[args.indexOf('-outCertchain') + 1], certificate);
+      writeFileSync(args[args.indexOf('-outCertChain') + 1], certificate);
       writeFileSync(args[args.indexOf('-outProfile') + 1], profile);
       return { status: 0, stdout: '', stderr: '' };
     }

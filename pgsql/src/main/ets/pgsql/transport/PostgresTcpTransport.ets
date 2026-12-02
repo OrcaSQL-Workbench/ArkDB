@@ -290,6 +290,10 @@ export class PostgresTcpTransport implements PostgresByteTransport {
   private tcp: PostgresTcpSocket | null = null;
   private tlsPrepared: boolean = false;
   private tlsActive: boolean = false;
+  private tlsConnectPending: boolean = false;
+  private tlsConnectTimeoutMs: number = SOCKET_CLOSE_TIMEOUT_MS;
+  private pendingTlsConnectError: ArkDbError | null = null;
+  private pendingTlsConnectTimer: number | null = null;
   private chunks: Uint8Array[] = [];
   private buffered: number = 0;
   private headIndex: number = 0;
@@ -422,8 +426,19 @@ export class PostgresTcpTransport implements PostgresByteTransport {
         }
       );
       phase = 'connect';
+      this.tlsConnectPending = true;
+      this.tlsConnectTimeoutMs = Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ?
+        Math.min(timeoutMs, SOCKET_CLOSE_TIMEOUT_MS) : SOCKET_CLOSE_TIMEOUT_MS;
+      this.pendingTlsConnectError = null;
       await this.runWhileOpen((): Promise<void> =>
         tls.connectTls(host, port, tlsConfig, timeoutMs));
+      const connectError = this.pendingTlsConnectError as ArkDbError | null;
+      this.clearPendingTlsConnectTimer();
+      this.tlsConnectPending = false;
+      this.pendingTlsConnectError = null;
+      if (connectError !== null) {
+        throw ArkDbError.tls(connectError.message, connectError.nativeCode);
+      }
       if (tlsConfig.mode === PostgresSslMode.VERIFY_FULL) {
         phase = 'verification';
         await this.runWhileOpen((): Promise<void> =>
@@ -432,6 +447,9 @@ export class PostgresTcpTransport implements PostgresByteTransport {
       this.throwIfFailed();
       this.tlsPrepared = false;
     } catch (error) {
+      this.clearPendingTlsConnectTimer();
+      this.tlsConnectPending = false;
+      this.pendingTlsConnectError = null;
       const failure = error instanceof ArkDbError ? error :
         ArkDbError.tls('PostgreSQL TLS ' + phase + ' failed: ' +
           asMessage(error as Object),
@@ -445,7 +463,7 @@ export class PostgresTcpTransport implements PostgresByteTransport {
     return new Promise<Uint8Array | null>(
       (resolve: (value: Uint8Array | null | PromiseLike<Uint8Array | null>) => void,
         reject: (reason?: Object) => void): void => {
-        if (this.pendingCloseTls !== 0 && this.pendingSends === 0 && this.unwindingSends === 0) this.flushPendingClose();
+        if (!this.tlsConnectPending && this.pendingCloseTls !== 0 && this.pendingSends === 0 && this.unwindingSends === 0) this.flushPendingClose();
         if (this.fatal !== null) {
           reject(this.fatal);
           return;
@@ -564,6 +582,10 @@ export class PostgresTcpTransport implements PostgresByteTransport {
   }
   private onClose(tls: boolean): void {
     if (this.fatal !== null || this.pendingCloseTls !== 0) return;
+    if (tls && this.tlsConnectPending && this.pendingTlsConnectError !== null) {
+      this.pendingCloseTls = 2;
+      return;
+    }
     if (this.pendingSends > 0 || this.unwindingSends > 0) {
       this.pendingCloseTls = tls ? 2 : 1;
       if (this.pendingSends > 0 && this.pendingCloseTimer === 0) {
@@ -578,12 +600,71 @@ export class PostgresTcpTransport implements PostgresByteTransport {
       ArkDbError.tls('PostgreSQL TLS socket closed by server') :
       ArkDbError.network('PostgreSQL socket closed by server'), true);
   }
+  private clearPendingTlsConnectTimer(): void {
+    if (this.pendingTlsConnectTimer !== null) {
+      const id = this.pendingTlsConnectTimer;
+      this.pendingTlsConnectTimer = null;
+      try {
+        this.timers.cancel(id);
+      } catch (e) {
+        if (this.closeFailure === null) {
+          this.closeFailure = ArkDbError.protocol(asMessage(e as Object));
+        }
+      }
+    }
+  }
   private clearPendingCloseTimer(): void { if (this.pendingCloseTimer !== 0) { const id = this.pendingCloseTimer; this.pendingCloseTimer = 0; try { this.timers.cancel(id); } catch (e) { if (this.closeFailure === null) this.closeFailure = ArkDbError.protocol(asMessage(e as Object)); } } }
   private flushPendingClose(): void {
     this.clearPendingCloseTimer(); const mode = this.pendingCloseTls; if (mode === 0) return; this.pendingCloseTls = 0;
     this.fail(mode === 2 ? ArkDbError.tls('PostgreSQL TLS socket closed by server') : ArkDbError.network('PostgreSQL socket closed by server'), true);
   }
   private onError(error: Object, tls: boolean): void {
+    if (tls && this.tlsConnectPending) {
+      const nextCode = postgresTransportNativeCode(error);
+      if (nextCode !== undefined) {
+        this.fail(ArkDbError.tls(
+          'PostgreSQL TLS socket error: ' + asMessage(error), nextCode));
+        return;
+      }
+      if (this.pendingTlsConnectError === null) {
+        // Give the connect rejection a bounded window to provide a native code.
+        const deferred = ArkDbError.tls(
+          'PostgreSQL TLS socket error: ' + asMessage(error));
+        this.pendingTlsConnectError = deferred;
+        if (this.pendingTlsConnectTimer === null) {
+          try {
+            let sync = false;
+            const id = this.timers.schedule((): void => {
+              sync = true;
+              this.pendingTlsConnectTimer = null;
+              if (this.tlsConnectPending && this.pendingTlsConnectError !== null) {
+                const pendingError = this.pendingTlsConnectError;
+                this.tlsConnectPending = false;
+                this.pendingTlsConnectError = null;
+                this.fail(pendingError);
+              }
+            }, this.tlsConnectTimeoutMs);
+            if (!sync) {
+              if (this.fatal === null && this.tlsConnectPending &&
+                this.pendingTlsConnectError !== null) {
+                this.pendingTlsConnectTimer = id;
+              } else {
+                try { this.timers.cancel(id); } catch (e) {
+                  if (this.closeFailure === null) {
+                    this.closeFailure = ArkDbError.protocol(asMessage(e as Object));
+                  }
+                }
+              }
+            }
+          } catch (_e) {
+            this.tlsConnectPending = false;
+            this.pendingTlsConnectError = null;
+            this.fail(deferred);
+          }
+        }
+      }
+      return;
+    }
     const code = postgresTransportNativeCode(error);
     this.fail(tls ?
       ArkDbError.tls(
@@ -648,7 +729,10 @@ export class PostgresTcpTransport implements PostgresByteTransport {
   }
   private fail(error: ArkDbError, alreadyClosed: boolean = false): void {
     if (this.fatal !== null) return;
+    this.clearPendingTlsConnectTimer();
     this.clearPendingCloseTimer();
+    this.tlsConnectPending = false;
+    this.pendingTlsConnectError = null;
     const closedByPeer = alreadyClosed || this.pendingCloseTls !== 0;
     this.pendingCloseTls = 0;
     this.fatal = error;
@@ -712,7 +796,7 @@ export class PostgresTcpTransport implements PostgresByteTransport {
     if (index >= 0) this.operationFailures.splice(index, 1);
   }
   private throwIfFailed(): void {
-    if (this.pendingCloseTls !== 0 && this.pendingSends === 0 && this.unwindingSends === 0) this.flushPendingClose();
+    if (!this.tlsConnectPending && this.pendingCloseTls !== 0 && this.pendingSends === 0 && this.unwindingSends === 0) this.flushPendingClose();
     if (this.fatal !== null) throw this.fatal;
   }
 }
@@ -740,6 +824,8 @@ interface CodedPlatformFailure {
   code?: number | string;
   nativeCode?: number | string;
   message?: string;
+  errorNumber?: number | string;
+  errorString?: string;
 }
 class PostgresPlatformError extends Error {
   readonly code?: number | string;
@@ -767,9 +853,11 @@ function postgresNetworkError(message: string,
 }
 function asMessage(error: Object): string {
   if (error instanceof Error && error.message.length > 0) return error.message;
-  const failure = error as BusinessError;
+  const failure = error as CodedPlatformFailure;
   if (failure !== null && failure !== undefined &&
     typeof failure.message === 'string' && failure.message.length > 0) return failure.message;
+  if (failure !== null && failure !== undefined &&
+    typeof failure.errorString === 'string' && failure.errorString.length > 0) return failure.errorString;
   return String(error);
 }
 export function postgresTransportNativeCode(
@@ -786,7 +874,9 @@ export function postgresTransportNativeCode(
   const coded = error as CodedPlatformFailure;
   const nativeCode = normalizeNativeCode(coded.nativeCode);
   if (nativeCode !== undefined) return nativeCode;
-  return normalizeNativeCode(coded.code);
+  const code = normalizeNativeCode(coded.code);
+  if (code !== undefined) return code;
+  return normalizeNativeCode(coded.errorNumber);
 }
 export function postgresWrapPlatformFailure(error: Object): Error {
   if (error instanceof ArkDbError || error instanceof PostgresPlatformError) {

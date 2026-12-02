@@ -2,16 +2,17 @@ import { buffer } from '@kit.ArkTS';
 import { describe, expect, it } from '@ohos/hypium';
 import { ArkDbError, ArkDbErrorKind } from '@arkdb/core';
 import {
-  PostgresAuthPlatform, PostgresUtf8Encoder, base64Decode, base64Encode,
-  buildPostgresCleartextPasswordResponse, buildPostgresMd5PasswordResponse,
-  constantTimeEqual, hmacSha256, pbkdf2HmacSha256, secureRandomBytes, sha256,
-  strictUtf8Decode, strictUtf8Encode, xorBytes
+  HarmonyPostgresAuthPlatform, PostgresAuthPlatform, PostgresUtf8Encoder,
+  base64Decode, base64Encode, buildPostgresCleartextPasswordResponse,
+  buildPostgresMd5PasswordResponse, constantTimeEqual, hmacSha256,
+  pbkdf2HmacSha256, secureRandomBytes, sha256, strictUtf8Decode,
+  strictUtf8Encode, xorBytes
 } from '../../../main/ets/pgsql/auth/PostgresAuthCrypto';
 import {
   PostgresSslMode
 } from '../../../main/ets/pgsql/model/PostgresConnectionConfig';
 import {
-  PostgresPreparedPassword, preparePostgresPassword
+  DefaultPostgresScramPort, PostgresPreparedPassword, preparePostgresPassword
 } from '../../../main/ets/pgsql/auth/PostgresSaslPrep';
 export default function postgresAuthPrimitivesTest(): void {
   describe('PostgresAuthPrimitives', () => {
@@ -60,6 +61,108 @@ export default function postgresAuthPrimitivesTest(): void {
       platform.failCrypto = true;
       await assertAsyncFailure((): Promise<Uint8Array> =>
         secureRandomBytes(4, platform), ArkDbErrorKind.Auth);
+    });
+    it('usesPlatformPbkdf2AndScrubsInputsAndReturnedBuffer', 0, async () => {
+      const platform = new NativePbkdf2Platform();
+      const password = strictUtf8Encode('password');
+      const salt = strictUtf8Encode('salt');
+      platform.onPbkdf2 = (): void => {
+        password[0] ^= 0xff;
+        salt[0] ^= 0xff;
+      };
+      const derived = await pbkdf2HmacSha256(password, salt, 2, 32, platform);
+      assertHex(derived,
+        'ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43');
+      expect(platform.pbkdf2Calls).assertEqual(1);
+      expect(platform.hmacCalls).assertEqual(0);
+      assertAllCleared(platform.pbkdf2Passwords);
+      assertAllCleared(platform.pbkdf2Salts);
+      assertAllCleared(platform.pbkdf2Outputs);
+      assertHex(derived,
+        'ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43');
+    });
+    it('validatesPlatformPbkdf2ResultsAndHonorsAbortAndEmptyFallback', 0, async () => {
+      const emptyFallback = new NativePbkdf2Platform();
+      assertHex(await pbkdf2HmacSha256(
+        new Uint8Array(0), strictUtf8Encode('salt'), 1, 32, emptyFallback),
+      'f135c27993baf98773c5cdb40a5706ce6a345cde61b000a67858650cd6a324d7');
+      assertHex(await pbkdf2HmacSha256(
+        strictUtf8Encode('password'), new Uint8Array(0), 1, 32, emptyFallback),
+      'c1232f10f62715fda06ae7c0a2037ca19b33cf103b727ba56d870c11f290a2ab');
+      expect(emptyFallback.pbkdf2Calls).assertEqual(0);
+      expect(emptyFallback.hmacCalls).assertEqual(2);
+
+      const abortedBefore = new NativePbkdf2Platform();
+      await assertAsyncFailure((): Promise<Uint8Array> =>
+        pbkdf2HmacSha256(strictUtf8Encode('password'), strictUtf8Encode('salt'),
+          2, 32, abortedBefore, (): boolean => true), ArkDbErrorKind.Cancelled);
+      expect(abortedBefore.pbkdf2Calls).assertEqual(0);
+
+      let disposed = false;
+      const abortedDuring = new NativePbkdf2Platform();
+      abortedDuring.onPbkdf2 = (): void => { disposed = true; };
+      await assertAsyncFailure((): Promise<Uint8Array> =>
+        pbkdf2HmacSha256(strictUtf8Encode('password'), strictUtf8Encode('salt'),
+          2, 32, abortedDuring, (): boolean => disposed), ArkDbErrorKind.Cancelled);
+      expect(abortedDuring.pbkdf2Calls).assertEqual(1);
+      assertAllCleared(abortedDuring.pbkdf2Passwords);
+      assertAllCleared(abortedDuring.pbkdf2Salts);
+      assertAllCleared(abortedDuring.pbkdf2Outputs);
+
+      let disposedOnFail = false;
+      const abortedOnError = new NativePbkdf2Platform();
+      abortedOnError.failPbkdf2 = true;
+      abortedOnError.onPbkdf2 = (): void => { disposedOnFail = true; };
+      await assertAsyncFailure((): Promise<Uint8Array> =>
+        pbkdf2HmacSha256(strictUtf8Encode('password'), strictUtf8Encode('salt'),
+          2, 32, abortedOnError, (): boolean => disposedOnFail), ArkDbErrorKind.Cancelled);
+      assertAllCleared(abortedOnError.pbkdf2Passwords);
+      assertAllCleared(abortedOnError.pbkdf2Salts);
+
+      const shortResult = new NativePbkdf2Platform();
+      shortResult.pbkdf2Result = new Uint8Array(31);
+      shortResult.pbkdf2Result.fill(0xab);
+      await assertAsyncFailure((): Promise<Uint8Array> =>
+        pbkdf2HmacSha256(strictUtf8Encode('password'), strictUtf8Encode('salt'),
+          2, 32, shortResult), ArkDbErrorKind.Auth);
+      assertAllCleared(shortResult.pbkdf2Passwords);
+      assertAllCleared(shortResult.pbkdf2Salts);
+      assertAllCleared(shortResult.pbkdf2Outputs);
+
+      const failing = new NativePbkdf2Platform();
+      failing.failPbkdf2 = true;
+      await assertAsyncFailure((): Promise<Uint8Array> =>
+        pbkdf2HmacSha256(strictUtf8Encode('password'), strictUtf8Encode('salt'),
+          2, 32, failing), ArkDbErrorKind.Auth);
+      assertAllCleared(failing.pbkdf2Passwords);
+      assertAllCleared(failing.pbkdf2Salts);
+    });
+    it('routesHarmonyPlatformPbkdf2ThroughCryptoKitKnownAnswers', 0, async () => {
+      const harmony = new HarmonyPostgresAuthPlatform();
+      const password = strictUtf8Encode('password');
+      const salt = strictUtf8Encode('salt');
+      const rfc6070 = await pbkdf2HmacSha256(password, salt, 2, 32, harmony);
+      assertHex(rfc6070,
+        'ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43');
+      assertHex(password, '70617373776f7264');
+      assertHex(salt, '73616c74');
+      rfc6070.fill(0);
+      assertHex(await pbkdf2HmacSha256(password, salt, 2, 32, harmony),
+        'ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43');
+
+      const rfc7677 = await pbkdf2HmacSha256(
+        strictUtf8Encode('pencil'), base64Decode('W22ZaJ0SNY7soEsUEjb6gQ=='), 4096, 32);
+      assertHex(rfc7677,
+        'c4a49510323ab4f952cac1fa99441939e78ea74d6be81ddf7096e87513dc615d');
+
+      const scramPort = new DefaultPostgresScramPort();
+      assertHex(await scramPort.deriveSaltedPassword(
+        strictUtf8Encode('pencil'), base64Decode('W22ZaJ0SNY7soEsUEjb6gQ=='), 4096),
+      'c4a49510323ab4f952cac1fa99441939e78ea74d6be81ddf7096e87513dc615d');
+
+      await assertAsyncFailure((): Promise<Uint8Array> =>
+        pbkdf2HmacSha256(strictUtf8Encode('unknown'), strictUtf8Encode('salt'),
+          2, 32, harmony), ArkDbErrorKind.Auth);
     });
     it('buildsLegacyMd5PayloadsFromIndependentTwoStageVectors', 0, async () => {
       await assertMd5Vector(
@@ -412,6 +515,7 @@ class ReferencePlatform implements PostgresAuthPlatform {
   afterFirstMd5: (() => void) | null = null;
   failCrypto: boolean = false;
   failNormalization: boolean = false;
+  hmacCalls: number = 0;
   md5Calls: number = 0;
   missingMd5Call: number = 0;
   private readonly missingMd5Result: Uint8Array | null = null;
@@ -430,6 +534,7 @@ class ReferencePlatform implements PostgresAuthPlatform {
     return this.shaResult === null ? referenceSha256(data) : this.shaResult;
   }
   async hmacSha256(key: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
+    this.hmacCalls += 1;
     if (this.failCrypto) throw new Error('HMAC unavailable');
     if (key.length !== 64) throw new Error('HMAC key block is not canonical');
     const result = this.hmacResult === null ? referenceHmacSha256(key, data) : this.hmacResult;
@@ -482,6 +587,51 @@ class Md5Step {
     this.inputHex = inputHex;
     this.outputHex = outputHex;
   }
+}
+class NativePbkdf2Platform extends ReferencePlatform {
+  pbkdf2Calls: number = 0;
+  pbkdf2Passwords: Uint8Array[] = [];
+  pbkdf2Salts: Uint8Array[] = [];
+  pbkdf2Outputs: Uint8Array[] = [];
+  pbkdf2Result: Uint8Array | null = null;
+  failPbkdf2: boolean = false;
+  onPbkdf2: (() => void) | null = null;
+  async pbkdf2HmacSha256(password: Uint8Array, salt: Uint8Array,
+    iterations: number, derivedKeyBytes: number): Promise<Uint8Array> {
+    this.pbkdf2Calls += 1;
+    this.pbkdf2Passwords.push(password);
+    this.pbkdf2Salts.push(salt);
+    if (this.onPbkdf2 !== null) {
+      const callback = this.onPbkdf2;
+      this.onPbkdf2 = null;
+      callback();
+    }
+    if (this.failPbkdf2) throw new Error('PBKDF2 unavailable');
+    const result = this.pbkdf2Result !== null ? this.pbkdf2Result :
+      referencePbkdf2HmacSha256(password, salt, iterations, derivedKeyBytes);
+    this.pbkdf2Outputs.push(result);
+    return result;
+  }
+}
+function referencePbkdf2HmacSha256(password: Uint8Array, salt: Uint8Array,
+  iterations: number, derivedKeyBytes: number): Uint8Array {
+  const output = new Uint8Array(derivedKeyBytes);
+  const blocks = Math.ceil(derivedKeyBytes / 32);
+  for (let block = 1; block <= blocks; block += 1) {
+    const firstInput = new Uint8Array(salt.length + 4);
+    firstInput.set(salt);
+    new DataView(firstInput.buffer).setUint32(salt.length, block, false);
+    let value = referenceHmacSha256(password, firstInput);
+    const accumulated = new Uint8Array(32);
+    accumulated.set(value);
+    for (let iteration = 1; iteration < iterations; iteration += 1) {
+      value = referenceHmacSha256(password, value);
+      for (let index = 0; index < 32; index += 1) accumulated[index] ^= value[index];
+    }
+    const offset = (block - 1) * 32;
+    output.set(accumulated.subarray(0, Math.min(32, derivedKeyBytes - offset)), offset);
+  }
+  return output;
 }
 class TrackingUtf8Encoder implements PostgresUtf8Encoder {
   readonly output: buffer.Buffer;

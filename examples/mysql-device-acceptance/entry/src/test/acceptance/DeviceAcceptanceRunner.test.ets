@@ -21,6 +21,8 @@ import {
 } from '../../main/ets/sample/DeviceReceiptSigner';
 
 const SCHEMA_CHALLENGE: string = '33'.repeat(32);
+const CANCELLATION_SQL: string = 'SELECT SLEEP(10) FROM (SELECT 1 UNION ALL SELECT 2) AS t';
+const SINGLE_ROW_SLEEP_SQL: string = 'SELECT SLEEP(10), 1';
 const CANCELLATION_QUERY_COMPLETED: string = 'query-completed';
 const CANCELLATION_NOT_RUNNING: string = 'not-running';
 const CANCELLATION_UNRELATED_ERROR: string = 'unrelated-error';
@@ -61,7 +63,8 @@ export default function deviceAcceptanceRunnerTest(): void {
       expect(response.failures).assertEqual(0);
       expect(response.errors).assertEqual(0);
       expect(response.ignored).assertEqual(0);
-      expect(factory.positive.queries.indexOf('SELECT SLEEP(10), 1') >= 0).assertTrue();
+      expect(factory.positive.queries.indexOf(CANCELLATION_SQL) >= 0).assertTrue();
+      expect(factory.positive.queries.indexOf(SINGLE_ROW_SLEEP_SQL)).assertEqual(-1);
       expect(factory.positive.preparedQueries[0]).assertEqual(
         'SELECT CAST(? AS UNSIGNED) AS exact_bigint, CAST(? AS DECIMAL(4,2)) AS exact_decimal, ' +
         'CAST(? AS BINARY(3)) AS exact_binary');
@@ -339,7 +342,9 @@ class FakeDeviceConnection implements DeviceAcceptanceConnection {
   queries: string[] = [];
   preparedQueries: string[] = [];
   private mismatch: boolean;
+  private sleepResolve: ((result: QueryResult) => void) | null = null;
   private sleepReject: ((error: Error) => void) | null = null;
+  private sleepSql: string = '';
 
   constructor(mismatch: boolean) {
     this.mismatch = mismatch;
@@ -364,10 +369,18 @@ class FakeDeviceConnection implements DeviceAcceptanceConnection {
 
   async query(sql: string): Promise<QueryResult> {
     this.queries.push(sql);
-    if (sql === 'SELECT SLEEP(10), 1') {
-      if (this.cancellationMode === CANCELLATION_QUERY_COMPLETED) return new QueryResult();
+    if (sql === CANCELLATION_SQL || sql === SINGLE_ROW_SLEEP_SQL) {
+      if (this.cancellationMode === CANCELLATION_QUERY_COMPLETED) {
+        const completed = new QueryResult();
+        completed.rows = [[1, 1]];
+        return completed;
+      }
       this.state = ConnectionState.Querying;
-      return new Promise<QueryResult>((_resolve, reject): void => { this.sleepReject = reject; });
+      this.sleepSql = sql;
+      return new Promise<QueryResult>((resolve, reject): void => {
+        this.sleepResolve = resolve;
+        this.sleepReject = reject;
+      });
     }
     if (sql.indexOf('required_missing_table') >= 0) {
       throw ArkDbError.server('Synthetic missing table.', 1146, '42S02');
@@ -378,15 +391,25 @@ class FakeDeviceConnection implements DeviceAcceptanceConnection {
   }
 
   interrupt(): void {
+    const resolve = this.sleepResolve;
     const reject = this.sleepReject;
+    const sql = this.sleepSql;
+    this.sleepResolve = null;
     this.sleepReject = null;
+    this.sleepSql = '';
     this.state = ConnectionState.Ready;
-    if (reject === null) return;
+    if (reject === null || resolve === null) return;
+    if (sql === SINGLE_ROW_SLEEP_SQL) {
+      const completed = new QueryResult();
+      completed.rows = [[1, 1]];
+      resolve(completed);
+      return;
+    }
     if (this.cancellationMode === CANCELLATION_UNRELATED_ERROR) {
       reject(ArkDbError.server('Synthetic unrelated server error.', 1105, 'HY000'));
       return;
     }
-    reject(ArkDbError.cancelled('Synthetic interruption.'));
+    reject(ArkDbError.server('Query execution was interrupted', 1317, '70100'));
   }
 
   async queryStream(_sql: string, _options: QueryOptions,
@@ -421,7 +444,7 @@ class FakeCancellation implements CoreDbExecutionController {
   }
 
   isInterruptionError(error: ArkDbError): boolean {
-    return error.kind === ArkDbErrorKind.Cancelled;
+    return error.kind === ArkDbErrorKind.Server && error.code === 1317;
   }
 }
 

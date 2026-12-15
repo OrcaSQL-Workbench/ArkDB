@@ -99,7 +99,7 @@ signing-independent content fingerprint; only `META-INF/` signing metadata may
 differ.
 
 The local API-24 HAP compiles the real CryptoArchitectureKit Ed25519 interface
-and signs only the exact UTF-8 view (`buffer`, `byteOffset`, `length`). The local
+and signs an owned copy of the exact UTF-8 bytes (`bytes.copy(out)`). The local
 unit runtime currently returns no Ed25519 signature bytes, so the production
 signer fails closed and no receipt is emitted there. G03 must prove real
 Ed25519 output on the signed physical-device HAP; Node verification already

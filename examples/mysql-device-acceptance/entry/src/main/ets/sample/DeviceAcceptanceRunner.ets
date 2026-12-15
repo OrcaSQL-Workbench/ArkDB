@@ -24,7 +24,7 @@ const BINARY_PROTOCOL_SQL: string =
   'CAST(? AS BINARY(3)) AS exact_binary';
 const AUTHORIZED_SCHEMA_SQL: string =
   'SELECT challenge_value FROM arkdb_device_acceptance WHERE challenge_id = ?';
-const CANCELLATION_SQL: string = 'SELECT SLEEP(10), 1';
+const CANCELLATION_SQL: string = 'SELECT SLEEP(10) FROM (SELECT 1 UNION ALL SELECT 2) AS t';
 const CHALLENGE_LIFETIME_MS: number = 24 * 60 * 60 * 1000;
 const DEVICE_PROFILES: string[] = ['M1', 'M2', 'M3', 'M4'];
 const DEVICE_FEATURES: string[] = [

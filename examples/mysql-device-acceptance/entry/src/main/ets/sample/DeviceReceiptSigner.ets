@@ -56,7 +56,9 @@ export class Ed25519DeviceReceiptSigner implements DeviceReceiptSigner {
 
 export function deviceReceiptPayloadBytes(payload: string): Uint8Array {
   const bytes = buffer.from(payload, 'utf-8');
-  return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.length);
+  const out = new Uint8Array(bytes.length);
+  bytes.copy(out);
+  return out;
 }
 
 function encodeBase64(bytes: Uint8Array): string {

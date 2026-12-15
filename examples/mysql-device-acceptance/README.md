@@ -114,7 +114,7 @@ be replayed.
 | `device-acceptance-cases.json` | Canonical ordered cases and runtime profile included in the acceptance fingerprint |
 | `device-evidence-policy.json` | Driver-specific suite, server, profile, feature, authentication, and TLS policy |
 | `entry/src/test/acceptance/DeviceAcceptanceRunner.test.ets` | Synthetic fixed-case, failure, unbound, and privacy behavior |
-| `entry/src/test/evidence/DeviceReceiptSigner.test.ets` | Exact UTF-8 view and Ed25519 vector behavior |
+| `entry/src/test/evidence/DeviceReceiptSigner.test.ets` | Exact owned UTF-8 bytes and Ed25519 vector behavior |
 | `entry/src/test/evidence/DeviceReceiptClipboard.test.ets` | Exact transfer and bounded-input rejection |
 
 The repository does not claim hardware remote attestation, direct read-only

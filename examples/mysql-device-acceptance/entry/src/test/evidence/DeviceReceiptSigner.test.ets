@@ -17,8 +17,18 @@ export default function deviceReceiptSignerTest(): void {
     it('usesOnlyTheExactUtf8ViewWhenTheBufferHasAByteOffset', 0, () => {
       const bytes = deviceReceiptPayloadBytes(PAYLOAD);
       expect(bytes.length).assertEqual(56);
+      expect(bytes.byteOffset).assertEqual(0);
+      expect(bytes.buffer.byteLength).assertEqual(56);
       expect(bytes[0]).assertEqual(123);
+      expect(bytes[51]).assertEqual(0xe7);
+      expect(bytes[52]).assertEqual(0x95);
+      expect(bytes[53]).assertEqual(0x8c);
       expect(bytes[bytes.length - 1]).assertEqual(125);
+
+      const empty = deviceReceiptPayloadBytes('');
+      expect(empty.length).assertEqual(0);
+      expect(empty.byteOffset).assertEqual(0);
+      expect(empty.buffer.byteLength).assertEqual(0);
     });
 
     it('roundTripsWhenCryptoKitSupportsEd25519AndOtherwiseFailsClosed', 0, async () => {
